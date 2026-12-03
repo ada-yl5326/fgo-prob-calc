@@ -1,5 +1,5 @@
 // 综合击破概率页面：把伤害组、发牌组、buff 组、送人组拖进各个回合（或先点组、再点格子），按世界线算出整个方案的综合击破率。
-// 回合表横竖转置：每一列是一个回合，从上往下是结算顺序（发牌 → 我方 buff → 击破 → 敌方 buff → 送人），
+// 回合表横竖转置：每一列是一个回合，从上往下是结算顺序（发牌 → 我方 buff → 击破 → 敌方 buff → 送人 → 反击），
 // 一列从上往下读就是一条世界线；分了条件的回合分成几小列（回合 / 条件 1 … / 其他）。规则见《世界线规则.md》
 (function () {
   'use strict';
@@ -17,25 +17,28 @@
   // ---------- 方案 ----------
 
   // 每回合：kill 伤害组、send 送人组、buff 我方 buff 组、ebuff 敌方 buff 组、kfail / sfail 我方 / 敌方 buff 失败时的伤害组 / 送人组、
-  // extra 各阶段的额外 SL { b, k, e, s }；global 全局额外 SL。
-  // split[t]：按条件分配 { alts, other（伤害组）, sends, sendOther, buffs, buffOther, ebuffs, ebuffOther, kfails, kfailOther, sfails, sfailOther }
-  //           送人、我方 buff、敌方 buff、失败时的送人空着 = 跟随回合；不分条件时为 null
-  const TURN_FIELDS = ['kill', 'send', 'buff', 'ebuff', 'kfail', 'sfail'];
-  const SPLIT_FIELDS = [['alts', 'other'], ['sends', 'sendOther'], ['buffs', 'buffOther'], ['ebuffs', 'ebuffOther'], ['kfails', 'kfailOther'], ['sfails', 'sfailOther']];
+  // counter 反击的伤害组（null = 没加反击、反击行不显示，'' = 加了、还没放组），extra 各阶段的额外 SL { b, k, e, s }；global 全局额外 SL。
+  // split[t]：按条件分配 { alts, other（伤害组）, sends, sendOther, buffs, buffOther, ebuffs, ebuffOther, kfails, kfailOther, sfails, sfailOther,
+  //           counters, counterOther }；送人、我方 buff、敌方 buff、失败时的送人、反击空着 = 跟随回合；不分条件时为 null
+  const TURN_FIELDS = ['kill', 'send', 'buff', 'ebuff', 'kfail', 'sfail', 'counter'];
+  const SPLIT_FIELDS = [['alts', 'other'], ['sends', 'sendOther'], ['buffs', 'buffOther'], ['ebuffs', 'ebuffOther'], ['kfails', 'kfailOther'], ['sfails', 'sfailOther'],
+    ['counters', 'counterOther']];
   /** 一个格子（slot + 是不是「buff 失败时」）→ [回合的字段, 条件格的字段, 其他格的字段] */
   const FIELD = {
     kill: ['kill', 'alts', 'other'], killfail: ['kfail', 'kfails', 'kfailOther'], send: ['send', 'sends', 'sendOther'],
     sendfail: ['sfail', 'sfails', 'sfailOther'], buff: ['buff', 'buffs', 'buffOther'], ebuff: ['ebuff', 'ebuffs', 'ebuffOther'],
+    counter: ['counter', 'counters', 'counterOther'],
   };
   /** 每种组能放进哪些格子 */
-  const ACCEPT = { kill: ['kill'], deal: ['deal'], send: ['send'], buff: ['buff', 'ebuff'] };
-  const KIND_OF = { kill: 'kill', deal: 'deal', send: 'send', buff: 'buff', ebuff: 'buff' };
+  const ACCEPT = { kill: ['kill', 'counter'], deal: ['deal'], send: ['send'], buff: ['buff', 'ebuff'] };
+  const KIND_OF = { kill: 'kill', counter: 'kill', deal: 'deal', send: 'send', buff: 'buff', ebuff: 'buff' };
 
   const emptyPlan = (n) => {
-    const p = { turns: n, kill: [], deal: [], split: [], send: [], buff: [], ebuff: [], kfail: [], sfail: [], extra: [], global: 0 };
-    for (let t = 0; t < n; t++) ['kill', 'split', 'send', 'buff', 'ebuff', 'kfail', 'sfail', 'extra'].forEach((k) => p[k].push(null));
+    const p = { turns: n, kill: [], deal: [], split: [], send: [], buff: [], ebuff: [], kfail: [], sfail: [], counter: [], extra: [], global: 0 };
+    for (let t = 0; t < n; t++) C.PER_TURN.forEach((k) => p[k].push(null));
     return p;
   };
+  const hasCounter = (t) => typeof plan.counter[t] === 'string';      // 这一回合加了反击（反击行显示出来）
   let plan = emptyPlan(3);
   let notice = '';                                       // 一次性的提示（例如引用的组被删除了）
 
@@ -85,6 +88,7 @@
   }
 
   const storeOf = { kill: Kill.store, kfail: Kill.store, send: Send.store, sfail: Send.store, buff: Buff.store, ebuff: Buff.store,
+    counter: Kill.store, counters: Kill.store, counterOther: Kill.store,
     alts: Kill.store, other: Kill.store, kfails: Kill.store, kfailOther: Kill.store, sends: Send.store, sendOther: Send.store,
     sfails: Send.store, sfailOther: Send.store, buffs: Buff.store, buffOther: Buff.store, ebuffs: Buff.store, ebuffOther: Buff.store };
 
@@ -139,7 +143,7 @@
   /** 这个组在方案里用了几处（删除组之前提示用） */
   function usage(kind, id) {
     if (kind === 'deal') return plan.deal.filter((p) => p.id === id).length;
-    const fields = { kill: [['kill', 'kfail'], ['alts', 'other', 'kfails', 'kfailOther']], send: [['send', 'sfail'], ['sends', 'sendOther', 'sfails', 'sfailOther']],
+    const fields = { kill: [['kill', 'kfail', 'counter'], ['alts', 'other', 'kfails', 'kfailOther', 'counters', 'counterOther']], send: [['send', 'sfail'], ['sends', 'sendOther', 'sfails', 'sfailOther']],
       buff: [['buff', 'ebuff'], ['buffs', 'buffOther', 'ebuffs', 'ebuffOther']] }[kind];
     if (!fields) return 0;
     let n = 0;
@@ -188,6 +192,7 @@
   const snapshot = () => {
     const p = JSON.parse(JSON.stringify(plan));
     ['send', 'buff', 'ebuff', 'kfail', 'sfail', 'extra'].forEach((k) => { if (!p[k].some(Boolean)) delete p[k]; });
+    if (p.counter.every((x) => x === null)) delete p.counter;
     if (!p.global) delete p.global;
     p.split.forEach((sp) => {
       if (!sp) return;
@@ -214,9 +219,10 @@
       add('kill', Kill.store, plan.kfail[t]);
       add('send', Send.store, plan.send[t]);
       add('send', Send.store, plan.sfail[t]);
+      add('kill', Kill.store, plan.counter[t]);
       if (!sp) continue;
       sp.buffs.concat(sp.buffOther, sp.ebuffs, sp.ebuffOther).forEach((id) => add('buff', Buff.store, id));
-      sp.alts.concat(sp.other, sp.kfails, sp.kfailOther).forEach((id) => add('kill', Kill.store, id));
+      sp.alts.concat(sp.other, sp.kfails, sp.kfailOther, sp.counters, sp.counterOther).forEach((id) => add('kill', Kill.store, id));
       sp.sends.concat(sp.sendOther, sp.sfails, sp.sfailOther).forEach((id) => add('send', Send.store, id));
     }
     return out;
@@ -241,26 +247,28 @@
       sp.cells.forEach((_, a) => subs.push({ text: '条件 ' + (a + 1), cards: shorts[a] || '' }));
       subs.push({ text: '其他' });
     }
-    const rate = (slot, x) => (x.rate === null ? (x.pending ? '计算中' : '未完成') : short(slot === 'ebuff' ? x.enemy : slot === 'send' ? x.final : x.rate));
-    const EMPTY = { buff: '不需要', kill: '不需要击破', ebuff: '不需要', send: '不需要送人' };
+    const rate = (slot, x, lead) => (slot === 'counter' ? counterText(x, lead)[0]
+      : x.rate === null ? (x.pending ? '计算中' : '未完成') : short(slot === 'ebuff' ? x.enemy : slot === 'send' ? x.final : x.rate));
+    const EMPTY = { buff: '不需要', kill: '不需要击破', ebuff: '不需要', send: '不需要送人', counter: '不需要反击' };
     /** 一格：id = 放的组；follow = 条件格空着时跟随的回合的组（undefined = 不跟随）；fail = 「没成功时用」格（undefined = 没有这一格） */
     const cellOf = (slot, id, opts) => {
       opts = opts || {};
       let lines, empty = false;
       if (id) {
         const x = infoOf(slot, id);
-        lines = [x.name, rate(slot, x) + (slot === 'kill' && x.rate !== null && x.sl ? ' · 换出牌 ' + x.sl : '')];
+        lines = slot === 'counter' ? [x.name, counterText(x, opts.lead).filter(Boolean).join(' · ')]
+          : [x.name, rate(slot, x) + (slot === 'kill' && x.rate !== null && x.sl ? ' · 换出牌 ' + x.sl : '')];
       } else if (opts.follow !== undefined) {
         empty = true;
         const f = opts.follow ? infoOf(slot, opts.follow) : null;
-        lines = f ? ['跟随回合', f.name + ' ' + rate(slot, f)] : ['跟随回合（' + EMPTY[slot] + '）'];
+        lines = f ? ['跟随回合', f.name + ' ' + rate(slot, f, opts.lead)] : ['跟随回合（' + EMPTY[slot] + '）'];
       } else { empty = true; lines = [opts.empty || EMPTY[slot]]; }
       if (opts.fail !== undefined) {
         const fx = opts.fail ? infoOf(slot, opts.fail) : null;
         lines.push('没成功时：' + (fx ? fx.name + ' ' + rate(slot, fx) : opts.failFollow ? '跟随回合' : '失败'));
       }
       if (opts.extra) lines.push('额外 SL ' + opts.extra);
-      return { span: 1, lines, kind: slot, empty };
+      return { span: 1, lines, kind: KIND_OF[slot], empty };
     };
     const rows = [];
     // 发牌行：发牌组跨它占的回合
@@ -297,6 +305,23 @@
       }
       rows.push(row);
     });
+    // 反击行：只有加了反击的回合有格子
+    if (plan.counter.some((x, t) => t < n && hasCounter(t))) {
+      const row = { label: '反击', enemy: true, cells: [] };
+      for (let t = 0; t < n; t++) {
+        const sp = plan.split[t] && r.splits[t] ? plan.split[t] : null, own = plan.counter[t] || null;
+        if (!hasCounter(t)) { row.cells.push({ span: width[t], lines: [], blank: true }); continue; }
+        row.cells.push(cellOf('counter', own, { lead: !!(sp || plan.kill[t] || plan.send[t]) }));
+        if (!sp) continue;
+        const column = (alt) => {
+          const o = alt === 'other', get = (key) => (o ? sp[FIELD[key][2]] : sp[FIELD[key][1]][alt]);
+          return cellOf('counter', get('counter'), { follow: own, lead: o || !!(get('kill') || get('send') || plan.send[t]) });
+        };
+        sp.alts.forEach((_, a) => row.cells.push(column(a)));
+        row.cells.push(column('other'));
+      }
+      rows.push(row);
+    }
     return { cols: width.reduce((a, b) => a + b, 0), heads, subs, rows };
   }
 
@@ -314,6 +339,7 @@
     if (r.kills[t]) parts.push('击破');
     if (r.ebuffs[t]) parts.push('敌方 buff');
     if (r.sends[t]) parts.push('送人');
+    if (r.counters[t]) parts.push('反击');
     return 'T' + (t + 1) + ' ' + (parts.join(' + ') || '回合');
   }
 
@@ -401,16 +427,17 @@
   /** 一种出牌（从击破到送人）的算式 */
   function lineText(x) {
     const L = x.line, pl = L.play, k = L.kill;
-    if (k && !L.qs.length && L.s === 1) return killText(k);
-    if (!k && !pl.ebuff && !pl.send) return '不需要击破、不需要送人，100%';
+    if (k && !L.qs.length && L.s === 1 && !L.ct) return killText(k);
+    if (!k && !pl.ebuff && !pl.send && !L.ct) return '不需要击破、不需要送人，100%';
     const parts = [];
     if (k) parts.push(quote(k.name) + '击破 ' + P(L.k));
     if (pl.ebuff) {
       const e = '敌方 buff' + quote(pl.ebuff.name) + ' ' + P(x.q), s = pl.send ? '送人' + quote(pl.send.name) + ' ' + P(L.s) : '不需要送人 100%';
       parts.push(L.sf === null ? e + ' × ' + s : '(' + e + ' × ' + s + ' + 敌方 buff 没成功 ' + P(1 - x.q) + ' × 没成功时用的送人' + quote(pl.sfail.name) + ' ' + P(L.sf) + ')');
     } else if (pl.send) parts.push('送人' + quote(pl.send.name) + ' ' + P(L.s));
+    if (L.ct) parts.push('反击' + quote(pl.counter.name) + ' ' + P(L.r));
     let h = parts.join(' × ') + (parts.length > 1 || pl.ebuff ? ' = 每条世界线 ' + P(x.A) : '');
-    if (L.c) h += '；换出牌 ' + L.c + ' 次（' + (k ? '伤害组' : '送人组') + '的 SL）→ 1 − (1 − ' + P(x.A) + ')^' + (L.c + 1) + ' = ' + P(x.rate);
+    if (L.c) h += '；换出牌 ' + L.c + ' 次（' + (k ? '伤害组' : pl.send ? '送人组' : '反击伤害组') + '的 SL）→ 1 − (1 − ' + P(x.A) + ')^' + (L.c + 1) + ' = ' + P(x.rate);
     return h;
   }
 
@@ -462,7 +489,7 @@
       return '我方 buff ' + (row.i + 1) + (res.length ? '〔' + res.join(' · ') + '〕' : '');
     }
     const L = row.line, m = row.m;
-    const pos = row.pos === 0 ? '击破' : row.pos <= m ? '敌方 buff' + (m > 1 ? ' ' + row.pos : '') : row.pos === m + 1 ? '送人' : '没成功时的送人';
+    const pos = row.pos === 0 ? '击破' : row.pos <= m ? '敌方 buff' + (m > 1 ? ' ' + row.pos : '') : row.pos === m + 1 ? '送人' : row.pos === m + 2 ? '没成功时的送人' : '反击';
     const res = [];
     if (L.c) res.push('换出牌 ' + row.c);
     if (ex.k) res.push('击破额外 ' + row.xk);
@@ -521,8 +548,8 @@
     const body = $('comboStepsBody');
     if (r.value === null) { body.innerHTML = '<p>' + (r.problems.length ? '方案输入完整后显示计算过程。' : '') + '</p>'; return; }
     if (!r.factors.length) { body.innerHTML = '<p>每个回合都是 100%（没放组，或者放的组都是 100%）。</p>'; return; }
-    let h = '<p>按回合顺序列出每一项（100% 的回合不列出）。每个回合按结算顺序：发牌 → 我方 buff → 击破 → 敌方 buff → 送人。' +
-      '一条世界线 = 一种出牌从击破走到送人；换出牌（伤害组的 SL）就是换一条新的世界线，击破、敌方 buff、送人一起重新判定，我方 buff 保留。</p>' +
+    let h = '<p>按回合顺序列出每一项（100% 的回合不列出）。每个回合按结算顺序：发牌 → 我方 buff → 击破 → 敌方 buff → 送人（→ 反击）。' +
+      '一条世界线 = 一种出牌从击破走到送人（加了反击时走到反击）；换出牌（伤害组的 SL）就是换一条新的世界线，击破、敌方 buff、送人、反击一起重新判定，我方 buff 保留。</p>' +
       '<ol>' + r.factors.map((f) => factorSteps(f, r)).join('') + '</ol>' +
       '<p class="sum">' + (r.global ? '不用全局额外 SL：' : '综合 = ') + (r.factors.length > 1 ? r.factors.map((f) => P(f.rate)).join(' × ') + ' = ' : '') + P(r.base) + '</p>';
     if (r.global) {
@@ -545,7 +572,7 @@
       '<span>' + esc(g.name) + '</span><small>' + esc(sub) + '</small></button>';
   }
 
-  const ROW_NAME = { kill: '击破', deal: '发牌', send: '送人', buff: '我方 buff 或敌方 buff' };
+  const ROW_NAME = { kill: '击破或反击', deal: '发牌', send: '送人', buff: '我方 buff 或敌方 buff' };
 
   function renderPalette() {
     $('paletteKill').innerHTML = Kill.store.list().map((g) => chip('kill', g, Kill.summary(g))).join('');
@@ -589,6 +616,16 @@
 
   const rateText = (x, key) => (x.rate === null ? (x.pending ? '计算中' : '未完成') : short(x[key || 'rate']));
 
+  /**
+   * 反击格的 [成功率, 小字]：lead = 这一列有伤害组或送人组（换出牌按它们的 SL，反击每条世界线判定一次、用不含 SL 的击破率）；
+   * 没有时反击自己的 SL 就是换出牌的次数
+   */
+  function counterText(x, lead) {
+    if (x.rate === null) return ['未完成', ''];
+    const single = x.single === undefined || x.single === null ? x.rate : x.single;
+    return lead ? [short(single), x.sl ? '不单独 SL' : ''] : [short(x.rate), x.sl ? '换出牌 ' + x.sl + ' 次' : ''];
+  }
+
   /** 一格：slot = 'buff' | 'kill' | 'ebuff' | 'send'，id = 放的组；follow = 空着时跟随的回合的组 id（条件格） */
   function cell(slot, t, alt, fail, id, opts) {
     opts = opts || {};
@@ -597,7 +634,8 @@
       let text = opts.empty;
       if (opts.follow !== undefined) {                   // 条件格空着：跟随回合，写出实际用的是哪个
         const f = opts.follow ? infoOf(slot, opts.follow) : null;
-        text = '跟随回合<small>' + (f ? esc(f.name) + ' ' + rateText(f, slot === 'ebuff' ? 'enemy' : slot === 'send' ? 'final' : 'rate') : opts.followEmpty) + '</small>';
+        const fr = !f ? '' : slot === 'counter' ? counterText(f, opts.lead)[0] : rateText(f, slot === 'ebuff' ? 'enemy' : slot === 'send' ? 'final' : 'rate');
+        text = '跟随回合<small>' + (f ? esc(f.name) + ' ' + fr : opts.followEmpty) + '</small>';
       }
       return emptySlot(slot, t, alt, fail, text, opts.pos, small);
     }
@@ -606,12 +644,13 @@
     if (slot === 'kill') { rate = rateText(x); if (x.rate !== null && x.sl) sub = '换出牌 ' + x.sl + ' 次'; }
     else if (slot === 'send') { rate = rateText(x, 'final'); if (x.rate !== null && x.sl) sub = opts.hasKill ? '按伤害组换出牌' : 'SL ' + x.sl + ' 次'; }
     else if (slot === 'buff') rate = rateText(x);
+    else if (slot === 'counter') [rate, sub] = counterText(x, opts.lead);
     else { rate = x.rate === null ? '未完成' : short(x.enemy); if (x.items && x.items.some((it) => it.sl)) sub = '不单独 SL'; }
     return groupItem(slot, t, alt, fail, id, x.name, rate, sub, x.rate === null && !x.pending, opts.pos, small);
   }
 
   function infoOf(slot, id) {
-    return slot === 'kill' ? killInfo(id) : slot === 'send' ? sendInfo(id) : buffInfo(id);
+    return slot === 'kill' || slot === 'counter' ? killInfo(id) : slot === 'send' ? sendInfo(id) : buffInfo(id);
   }
 
   /** 条件的简短写法里的 B / A / Q 按卡色上色 */
@@ -626,11 +665,12 @@
   }
 
   function renderTimeline(r) {
-    const n = plan.turns, anySplit = r.splits.some(Boolean);
+    const n = plan.turns, anySplit = r.splits.some(Boolean), anyCounter = plan.counter.some((x, t) => t < n && hasCounter(t));
     let row = 1;
     const R = { head: row++ };
     if (anySplit) R.sub = row++;
     Object.assign(R, { deal: row++, buff: row++, kill: row++, ebuff: row++, send: row++ });
+    if (anyCounter) R.counter = row++;                   // 反击行：有回合加了反击才显示
     const start = [], width = [];
     let col = 2;
     for (let t = 0; t < n; t++) {
@@ -643,7 +683,7 @@
     // 第一列：各行的名称（左右滑动时固定）
     let html = '<div class="tl-lab tl-corner"' + at('head', 1) + '>回合</div>' + (anySplit ? '<div class="tl-lab"' + at('sub', 1) + '></div>' : '') +
       [['deal', '发牌', 'my'], ['buff', '我方<br>buff', 'my'], ['kill', '击破', 'my'], ['ebuff', '敌方<br>buff', 'enemy'], ['send', '送人', 'enemy']]
-        .map(([k, text, cls]) => '<div class="tl-lab ' + cls + '"' + at(k, 1) + '>' + text + '</div>').join('');
+        .concat(anyCounter ? [['counter', '反击', 'enemy']] : []).map(([k, text, cls]) => '<div class="tl-lab ' + cls + '"' + at(k, 1) + '>' + text + '</div>').join('');
 
     const turnRate = {};
     r.factors.forEach((f) => { if (f.kind === 'turn') turnRate[f.turn] = f.rate; });
@@ -653,8 +693,13 @@
       const sub = sp ? '按条件' : turnRate[t] !== undefined ? (turnRate[t] === null ? '—' : short(turnRate[t])) : '';
       html += '<div class="tl-head" data-head-turn="' + t + '"' + at('head', s0, w) + '>T' + (t + 1) + (sub ? '<small>' + sub + '</small>' : '') + '</div>';
       if (r.cover[t] < 0) html += emptySlot('deal', t, undefined, false, '不要求发牌', at('deal', s0, w));
-      // 每个阶段的格子下面：这一回合这个阶段的额外 SL
-      const stage = (row, k, inner) => '<div class="tl-cell"' + at(row, s0) + '>' + inner + xslChip(t, k) + '</div>';
+      // 每个阶段的格子下面：这一回合这个阶段的额外 SL；送人格下面还有「＋反击」（没加反击时）
+      const stage = (row, k, inner) => '<div class="tl-cell"' + at(row, s0) + '>' + inner + xslChip(t, k) +
+        (row === 'send' && !hasCounter(t) ? '<button type="button" class="tl-mini" data-counter-add="' + t + '" aria-label="T' + (t + 1) + ' 加反击">＋反击</button>' : '') + '</div>';
+      // 反击格（「回合」那一小列）：没有阶段专用的额外 SL，下面是「去掉反击」
+      const counterCell = (lead) => '<div class="tl-cell"' + at('counter', s0) + '>' +
+        cell('counter', t, undefined, false, plan.counter[t] || null, { empty: '不需要反击', lead }) +
+        '<button type="button" class="tl-mini" data-counter-del="' + t + '" aria-label="去掉 T' + (t + 1) + ' 的反击">去掉反击</button></div>';
       if (!sp) {
         html += stage('buff', 'b', cell('buff', t, undefined, false, plan.buff[t], { empty: '不需要' }));
         html += stage('kill', 'k', cell('kill', t, undefined, false, plan.kill[t], { empty: '不需要击破' }) +
@@ -663,6 +708,7 @@
         html += stage('ebuff', 'e', cell('ebuff', t, undefined, false, plan.ebuff[t], { empty: '不需要' }));
         html += stage('send', 's', cell('send', t, undefined, false, plan.send[t], { empty: '不需要送人', hasKill: !!plan.kill[t] }) +
           (plan.ebuff[t] ? failBox('send', t, undefined, plan.sfail[t]) : ''));
+        if (hasCounter(t)) html += counterCell(!!(plan.kill[t] || plan.send[t]));
         continue;
       }
       // 分了条件：小列「回合」放跟随用的组，然后各条件、其他
@@ -674,6 +720,7 @@
       html += stage('ebuff', 'e', cell('ebuff', t, undefined, false, plan.ebuff[t], { empty: '不需要' }));
       html += stage('send', 's', cell('send', t, undefined, false, plan.send[t], { empty: '不需要送人' }) +
         (plan.ebuff[t] ? failBox('send', t, undefined, plan.sfail[t]) : ''));
+      if (hasCounter(t)) html += counterCell(true);
       const column = (alt, c, label, title) => {
         const o = alt === 'other', get = (k) => (o ? raw[FIELD[k][2]] : raw[FIELD[k][1]][alt]);
         const tag = o ? '' : shorts[alt] || '';
@@ -686,6 +733,10 @@
         h += cell('ebuff', t, alt, false, get('ebuff'), { follow: plan.ebuff[t], followEmpty: '（不需要）', pos: at('ebuff', c) });
         h += '<div class="tl-cell"' + at('send', c) + '>' + cell('send', t, alt, false, get('send'), { follow: plan.send[t], followEmpty: '（不需要送人）', hasKill: !!get('kill') }) +
           (hasEbuff ? failBox('send', t, alt, get('sendfail'), plan.ebuff[t] ? plan.sfail[t] : null) : '') + '</div>';
+        if (hasCounter(t)) {
+          h += cell('counter', t, alt, false, get('counter'), { follow: plan.counter[t] || null, followEmpty: '（不需要反击）',
+            lead: o || !!(get('kill') || get('send') || plan.send[t]), pos: at('counter', c) });   // 「其他」没放伤害组 = 失败，不显示反击自己的 SL
+        }
         return h;
       };
       sp.cells.forEach((_, a) => { html += column(a, s0 + 1 + a, '条件 ' + (a + 1), texts[a] || ''); });
@@ -707,7 +758,7 @@
     });
     const tl = $('timeline');
     tl.style.gridTemplateColumns = '3em repeat(' + (col - 2) + ', minmax(80px, 1fr))';
-    tl.style.gridTemplateRows = 'auto' + (anySplit ? ' auto' : '') + ' repeat(5, minmax(52px, auto))';
+    tl.style.gridTemplateRows = 'auto' + (anySplit ? ' auto' : '') + ' repeat(' + (anyCounter ? 6 : 5) + ', minmax(52px, auto))';
     tl.innerHTML = html;
     $('turnMinus').disabled = n <= 1;
     $('turnPlus').disabled = n >= C.MAX_TURNS;
@@ -783,7 +834,7 @@
     const [turnField, many, one] = FIELD[a.slot + (a.fail ? 'fail' : '')];
     const sp = plan.split[a.turn];
     if (a.alt === undefined || !sp) {
-      plan[turnField][a.turn] = id;
+      plan[turnField][a.turn] = !id && a.slot === 'counter' ? '' : id;   // 反击格拿走组后还在（「去掉反击」才去掉这一行）
       if (!id && a.slot === 'buff' && !a.fail) plan.kfail[a.turn] = null;     // 没有 buff 组就没有「buff 失败时」
       if (!id && a.slot === 'ebuff' && !a.fail) plan.sfail[a.turn] = null;
     } else if (a.alt === 'other') sp[one] = id;
@@ -836,6 +887,14 @@
       return;
     }
     if (b.dataset.merge !== undefined) { merge(Number(b.dataset.merge)); commit(); return; }
+    if (b.dataset.counterAdd !== undefined) { plan.counter[Number(b.dataset.counterAdd)] = ''; commit(); return; }
+    if (b.dataset.counterDel !== undefined) {           // 去掉反击：连条件格里的反击一起去掉
+      const t = Number(b.dataset.counterDel), sp = plan.split[t];
+      plan.counter[t] = null;
+      if (sp) { sp.counters = sp.counters.map(() => null); sp.counterOther = null; }
+      commit();
+      return;
+    }
     if (b.dataset.xsl !== undefined) {
       const [t, k] = b.dataset.xsl.split(':');
       extraSel = extraSel && extraSel.t === Number(t) && extraSel.k === k ? null : { t: Number(t), k };
@@ -883,8 +942,8 @@
     commit();
   });
   $('comboClear').addEventListener('click', () => {
-    if (!anyUsed() && !plan.global && !plan.extra.some(Boolean)) return;
-    G.confirmBox('清空方案里放好的组和额外 SL？\n伤害组、发牌组、buff 组、送人组本身不会删除。', { ok: '清空方案', danger: true }).then((yes) => {
+    if (!anyUsed() && !plan.global && !plan.extra.some(Boolean) && !plan.counter.some((x) => x !== null)) return;
+    G.confirmBox('清空方案里放好的组、反击和额外 SL？\n伤害组、发牌组、buff 组、送人组本身不会删除。', { ok: '清空方案', danger: true }).then((yes) => {
       if (!yes) return;
       plan = emptyPlan(plan.turns);
       selected = null;

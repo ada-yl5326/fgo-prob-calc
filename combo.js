@@ -1,7 +1,7 @@
 /*
  * 综合击破概率的计算核心（不依赖浏览器，tests/test_web_combo.py 用 Node 对照验证）。规则见《世界线规则.md》。
  *
- * 方案：若干个回合。每个回合按结算顺序分 5 步：发牌 → 我方 buff → 击破 → 敌方 buff → 送人。
+ * 方案：若干个回合。每个回合按结算顺序分 6 步：发牌 → 我方 buff → 击破 → 敌方 buff → 送人 → 反击（反击平时不用，手动加上才有）。
  * 发牌组按它的共享范围占连续的 1 ~ 3 个回合，放在第 k 回合表示第 k 回合重新洗牌、这几个回合共享一轮发牌。
  *
  * 世界线：一条世界线 = 从头到尾的一次完整经过（包括在哪里失败、在哪里 SL）。世界线互不重叠，
@@ -13,8 +13,10 @@
  * 一个回合里（同一手牌）：
  *   我方 buff：buff 一个一个判定，失败时用这个 buff 自己的 SL 次数重抽（只重抽它，前面的保留）；
  *              buff 组全部成功 → 用「击破」格的伤害组；有 buff 失败了 → 用「buff 失败时」格的伤害组（空着 = 失败）。
- *   击破 → 敌方 buff → 送人：换出牌 = 一条新的世界线，从击破开始全部重抽（我方 buff 保留）；
- *              换出牌的次数 = 伤害组的 SL 次数（没放伤害组时 = 送人组的 SL 次数）。
+ *   击破 → 敌方 buff → 送人 → 反击：换出牌 = 一条新的世界线，从击破开始全部重抽（我方 buff 保留）；
+ *              换出牌的次数 = 伤害组的 SL 次数（没放伤害组时 = 送人组的 SL 次数，也没放送人组时 = 反击伤害组的 SL 次数）。
+ *              反击（巴泽特这类在敌方行动阶段的攻击）：放一个伤害组，每条世界线判定一次（用它不含 SL 的击破率），
+ *              没有阶段专用的额外 SL，失败时只能换出牌或用全局额外 SL（只重抽反击）。
  *              敌方 buff 一个一个判定（每条世界线判定一次，不能单独 SL）；全部成功 → 用「送人」格的送人组，
  *              有失败 → 用「buff 失败时」格的送人组（空着 = 这条世界线失败）。
  *   额外 SL：每个回合的每个阶段可以有专用的次数，整个方案还可以有全局的次数（每条世界线一共只能用这么多次）。
@@ -61,9 +63,12 @@
 
   // ==================== 一个回合：遍历世界线（动态规划） ====================
 
+  /** 伤害组一次的击破率（不含 SL；没有 single 时 rate 就是一次的） */
+  var singleOf = function (kill) { return kill.single === undefined || kill.single === null ? kill.rate : kill.single; };
+
   /**
-   * 一种出牌（从击破到送人）的参数：k 单次击破率，c 换出牌次数，qs 敌方 buff 的单次成功率，
-   * s 送人成功率（不含 SL），sf 敌方 buff 失败时的送人成功率（null = 失败）
+   * 一种出牌（从击破到反击）的参数：k 单次击破率，c 换出牌次数，qs 敌方 buff 的单次成功率，
+   * s 送人成功率（不含 SL），sf 敌方 buff 失败时的送人成功率（null = 失败），r 反击的单次击破率（ct = 有没有反击）
    */
   function lineOf(play, kill) {
     var k = 1, c = 0;
@@ -72,8 +77,9 @@
       k = plain ? kill.rate : kill.single;
       c = plain ? 0 : kill.sl || 0;
     } else if (play.send) c = play.send.sl || 0;
+    else if (play.counter) c = play.counter.single === undefined || play.counter.single === null ? 0 : play.counter.sl || 0;
     return {
-      k: k, c: c, kill: kill, play: play,
+      k: k, c: c, kill: kill, play: play, r: play.counter ? singleOf(play.counter) : 1, ct: !!play.counter,
       qs: play.ebuff && play.ebuff.items ? play.ebuff.items.map(function (x) { return x.single; }) : [],
       s: play.send ? play.send.rate : 1,
       sf: play.ebuff && play.sfail ? play.sfail.rate : null,
@@ -97,10 +103,10 @@
   /**
    * 一种出牌的世界线：从击破开始，还能换 L.c 次出牌、资源 r 时的最好结果。
    * 成功 → W[g]（后面回合的值）；放弃这种出牌 → fail[r]（换下一种出牌）。返回各资源下的值 Float64Array(NR)
-   * 位置：0 击破，1 ~ m 第几个敌方 buff，m+1 送人，m+2 敌方 buff 失败时的送人
+   * 位置：0 击破，1 ~ m 第几个敌方 buff，m+1 送人，m+2 敌方 buff 失败时的送人，m+3 反击（没有反击时 = 直接成功）
    */
   function lineDP(L, dims, W, fail, budget) {
-    var m = L.qs.length, P = m + 3, SO = m + 1, SF = m + 2, NR = dims.NR;
+    var m = L.qs.length, P = m + 4, SO = m + 1, SF = m + 2, CT = m + 3, NR = dims.NR;
     var cur = new Float64Array(NR * P), prev = null;
     for (var c = 0; c <= L.c; c++) {
       budget.work += NR * P;
@@ -108,17 +114,19 @@
       for (var r = 0; r < NR; r++) {
         var g = dims.g[r], base = r * P;
         var low = c > 0 ? Math.max(fail[r], prev[r]) : fail[r];   // 放弃，或者换出牌（从击破重来）
-        var best;
+        var best = low;                                  // 反击：没有阶段专用的额外 SL，只能换出牌或用全局额外 SL
+        if (g > 0) best = Math.max(best, cur[(r - 1) * P + CT]);
+        var after = cur[base + CT] = L.r * W[g] + (1 - L.r) * best;
         if (L.sf !== null) {                             // 敌方 buff 失败后的送人
           best = low;
           if (dims.xs[r] > 0) best = Math.max(best, cur[(r - dims.dS) * P + SF]);
           if (g > 0) best = Math.max(best, cur[(r - 1) * P + SF]);
-          cur[base + SF] = L.sf * W[g] + (1 - L.sf) * best;
+          cur[base + SF] = L.sf * after + (1 - L.sf) * best;
         }
         best = low;                                      // 送人
         if (dims.xs[r] > 0) best = Math.max(best, cur[(r - dims.dS) * P + SO]);
         if (g > 0) best = Math.max(best, cur[(r - 1) * P + SO]);
-        cur[base + SO] = L.s * W[g] + (1 - L.s) * best;
+        cur[base + SO] = L.s * after + (1 - L.s) * best;
         for (var i = m - 1; i >= 0; i--) {               // 敌方 buff
           var pos = 1 + i, next = i === m - 1 ? SO : pos + 1;
           best = low;
@@ -205,14 +213,14 @@
 
   /**
    * 没有额外 SL 时的算式（计算过程用；和上面的动态规划结果相同）：
-   *   一条世界线 A = 击破 × (敌方 buff × 送人 + (1 − 敌方 buff) × 失败时的送人)，换出牌 c 次 → 1 − (1 − A)^(c+1)
+   *   一条世界线 A = 击破 × (敌方 buff × 送人 + (1 − 敌方 buff) × 失败时的送人) × 反击，换出牌 c 次 → 1 − (1 − A)^(c+1)
    *   几种出牌 → 1 − Π(1 − 各出牌)；有我方 buff：buff × 成功时 + (1 − buff) × 失败时；几组 buff 选最好的
    */
   function closedForm(spec) {
     var lineRate = function (L) {
       var q = L.qs.reduce(function (a, x) { return a * x; }, 1);
-      var A = L.k * (q * L.s + (1 - q) * (L.sf === null ? 0 : L.sf));
-      var onlyKill = L.kill && !L.qs.length && L.s === 1;   // 只有伤害组：直接用击破页算好的 SL 后的击破率
+      var A = L.k * (q * L.s + (1 - q) * (L.sf === null ? 0 : L.sf)) * L.r;
+      var onlyKill = L.kill && !L.qs.length && L.s === 1 && !L.ct;   // 只有伤害组：直接用击破页算好的 SL 后的击破率
       return { line: L, q: q, A: A, rate: onlyKill ? L.kill.rate : withSL(A, L.c) };
     };
     var any = function (list) { return 1 - list.reduce(function (a, x) { return a * (1 - x.rate); }, 1); };
@@ -257,13 +265,15 @@
         }
         return (memoF[key] = best);
       }
+      /** 走到某一步（null = 成功）；必定成功的步骤（例如没放送人组时的送人）不单独列出，直接走到下一步 */
       function V(j, mask, pos, c, xk, xe, xs) {
+        var L = lines[j], m = L.qs.length, SO = m + 1, SF = m + 2, CT = m + 3;
+        var p = pos === 0 ? L.k : pos <= m ? L.qs[pos - 1] : pos === SO ? L.s : pos === SF ? L.sf : L.r;
+        var next = pos === 0 ? (m ? 1 : SO) : pos < m ? pos + 1 : pos === m ? SO : pos === CT || !L.ct ? null : CT;
+        if (pos > 0 && p >= 1) return next === null ? null : V(j, mask, next, c, xk, xe, xs);
         var key = [j, mask, pos, c, xk, xe, xs].join(',');
         if (memoV[key]) return memoV[key];
         tooMany();
-        var L = lines[j], m = L.qs.length, SO = m + 1, SF = m + 2;
-        var p = pos === 0 ? L.k : pos <= m ? L.qs[pos - 1] : pos === SO ? L.s : L.sf;
-        var next = pos === 0 ? (m ? 1 : SO) : pos < m ? pos + 1 : pos === m ? SO : null;
         var row = { kind: 'line', tag: tag, line: L, many: lines.length > 1, pos: pos, m: m, c: c, xk: xk, xe: xe, xs: xs, p: p };
         memoV[key] = row;
         row.next = next === null ? null : V(j, mask, next, c, xk, xe, xs);
@@ -275,9 +285,9 @@
           if (c > 0) row.opts.push({ label: '换出牌', row: V(j, mask, 0, c - 1, xk, xe, xs) });
           if (pos === 0 && xk > 0) row.opts.push({ label: '用击破阶段的额外 SL', row: V(j, mask, 0, c, xk - 1, xe, xs) });
           if (pos >= 1 && pos <= m && xe > 0) row.opts.push({ label: '用敌方 buff 阶段的额外 SL', row: V(j, mask, pos, c, xk, xe - 1, xs) });
-          if (pos >= 1 && pos <= m && L.sf !== null) row.opts.push({ label: '改用「没成功时用」的送人', row: V(j, mask, SF, c, xk, xe, xs) });
-          if (pos >= SO && xs > 0) row.opts.push({ label: '用送人阶段的额外 SL', row: V(j, mask, pos, c, xk, xe, xs - 1) });
-          row.opts.forEach(function (o) { if (o.row) o.v = o.row.v; });
+          if (pos >= 1 && pos <= m && L.sf !== null) row.opts.push({ label: '改用「没成功时用」的送人', row: V(j, mask, SF, c, xk, xe, xs), done: true });
+          if ((pos === SO || pos === SF) && xs > 0) row.opts.push({ label: '用送人阶段的额外 SL', row: V(j, mask, pos, c, xk, xe, xs - 1) });
+          row.opts.forEach(function (o) { if (o.row) o.v = o.row.v; else if (o.done) o.v = 1; });   // done：后面的步骤都必定成功
           row.pick = 0;
           row.opts.forEach(function (o, i) { if (o.v > row.opts[row.pick].v + 1e-15) row.pick = i; });
         }
@@ -340,11 +350,12 @@
    *          以下都可以省略：
    *          send: [送人组 id] × turns, buff: [我方 buff 组 id] × turns, ebuff: [敌方 buff 组 id] × turns,
    *          kfail: [我方 buff 失败时的伤害组 id] × turns, sfail: [敌方 buff 失败时的送人组 id] × turns,
+   *          counter: [反击的伤害组 id | ''（加了反击、还没放组）| null（没加反击）] × turns,
    *          extra: [{ b, k, e, s }（各阶段的额外 SL）| null] × turns, global: 全局额外 SL,
    *          split: [null | { alts: [伤害组 id | null] × 条件数, other: 伤害组 id | null,
-   *                           sends / buffs / ebuffs / kfails / sfails: [组 id | null] × 条件数,
-   *                           sendOther / buffOther / ebuffOther / kfailOther / sfailOther: 组 id | null }] × turns }
-   *          分条件时，送人、我方 buff、敌方 buff、失败时的送人空着 = 跟随回合；伤害组、失败时的伤害组不跟随。
+   *                           sends / buffs / ebuffs / kfails / sfails / counters: [组 id | null] × 条件数,
+   *                           sendOther / buffOther / ebuffOther / kfailOther / sfailOther / counterOther: 组 id | null }] × turns }
+   *          分条件时，送人、我方 buff、敌方 buff、失败时的送人、反击空着 = 跟随回合；伤害组、失败时的伤害组不跟随。
    * kill(id) → { name, rate: SL 后的击破率 | null（没输入完整）, single: 不含 SL 的击破率, sl: SL 次数 }（single、sl 可省略）
    * send(id) → { name, rate: 不含 SL 的送人成功率 | null, sl: SL 次数, pending: 还在计算 }
    * buff(id) → { name, rate: 我方阶段的成功率 | null（没输入完整）, items: [{ single, sl }] }
@@ -355,7 +366,7 @@
    *   base: 不用全局额外 SL 时的综合击破率（global = 0 时就是 value）,
    *   placements: [{ at, end, id, name, rate, span, servants, shown: 实际显示占几格, reshuffle: 'first' | 'natural' | 'forced', conflict: null | 文字 }],
    *   cover: 每回合被哪个发牌组占用（placements 的序号，-1 = 没有）,
-   *   kills / sends / buffs / ebuffs / kfails / sfails: 每回合的组 { id, name, rate, … } | null, extras: 每回合 { b, k, e, s },
+   *   kills / sends / buffs / ebuffs / kfails / sfails / counters: 每回合的组 { id, name, rate, … } | null, extras: 每回合 { b, k, e, s },
    *   splits: 每回合实际生效的分条件（各格的组，同上）| null（不在发牌组里的回合不生效）,
    *   blocks: 公式按洗牌分组 [{ from, to, placement: 序号 | -1, factors }],
    *   factors: 全部不是 100% 的因子（按回合顺序，不含全局额外 SL）：
@@ -389,9 +400,10 @@
     };
 
     var T = function (t) { return 'T' + (t + 1) + ' '; };
-    var kills = [], sends = [], buffs = [], ebuffs = [], kfails = [], sfails = [], extras = [];
+    var kills = [], sends = [], buffs = [], ebuffs = [], kfails = [], sfails = [], extras = [], counters = [];
     for (var t = 0; t < n; t++) {
       kills.push(killInfo(field('kill', t), 'T' + (t + 1) + ' '));
+      counters.push(killInfo(field('counter', t), T(t) + '反击'));
       sends.push(sendInfo(field('send', t), T(t)));
       buffs.push(buffInfo(field('buff', t), T(t) + '我方 buff '));
       ebuffs.push(buffInfo(field('ebuff', t), T(t) + '敌方 buff '));
@@ -442,6 +454,7 @@
           buff: buffInfo(get('buffs', 'buffOther'), where + '我方 buff '),
           ebuff: buffInfo(get('ebuffs', 'ebuffOther'), where + '敌方 buff '),
           send: sendInfo(get('sends', 'sendOther'), where),
+          counter: killInfo(get('counters', 'counterOther'), where + '反击'),
         };
         c.kfail = c.buff || buffs[t] ? killInfo(get('kfails', 'kfailOther'), where + ' buff 失败时') : null;
         c.sfail = c.ebuff || ebuffs[t] ? sendInfo(get('sfails', 'sfailOther'), where + ' buff 失败时') : null;
@@ -461,8 +474,8 @@
     function playOf(t, cell) {
       var pl = cell
         ? { buff: cell.buff || buffs[t], kill: cell.kill, ebuff: cell.ebuff || ebuffs[t], send: cell.send || sends[t], kfail: cell.kfail,
-            sfail: cell.sfail || sfails[t] }
-        : { buff: buffs[t], kill: kills[t], ebuff: ebuffs[t], send: sends[t], kfail: kfails[t], sfail: sfails[t] };
+            sfail: cell.sfail || sfails[t], counter: cell.counter || counters[t] }
+        : { buff: buffs[t], kill: kills[t], ebuff: ebuffs[t], send: sends[t], kfail: kfails[t], sfail: sfails[t], counter: counters[t] };
       if (!pl.buff) pl.kfail = null;
       if (!pl.ebuff) pl.sfail = null;
       return pl;
@@ -479,7 +492,7 @@
         if (splits[t].other.kill) plays.push({ play: playOf(t, splits[t].other), alts: ['other'] });
       } else which.forEach(function (a) { plays.push({ play: playOf(t, splits[t].cells[a]), alts: [a] }); });
       var clusters = [], byBuff = {};
-      var sig = function (pl) { return [pl.kfail, pl.ebuff, pl.send, pl.sfail].map(function (x) { return x ? x.id : ''; }).join('|'); };
+      var sig = function (pl) { return [pl.kfail, pl.ebuff, pl.send, pl.sfail, pl.counter].map(function (x) { return x ? x.id : ''; }).join('|'); };
       plays.forEach(function (x) {
         var pl = x.play, bk = pl.buff ? pl.buff.id : '';
         var cl = byBuff[bk];
@@ -518,7 +531,7 @@
         if (cl.buff && cl.buff.rate === null) return true;
         return cl.lines.concat(cl.failLines).some(function (L) {
           var pl = L.play;
-          return (L.kill && L.kill.rate === null) || [pl.ebuff, pl.send, pl.sfail].some(function (x) { return x && x.rate === null; });
+          return (L.kill && L.kill.rate === null) || [pl.ebuff, pl.send, pl.sfail, pl.counter].some(function (x) { return x && x.rate === null; });
         });
       });
     }
@@ -545,7 +558,7 @@
     }
 
     var describe = function (t) {                        // 一个回合放了哪些组（因子的名称）
-      return [buffs[t], kills[t], ebuffs[t], sends[t]].filter(Boolean).map(function (x) { return x.name; }).join(' + ');
+      return [buffs[t], kills[t], ebuffs[t], sends[t], counters[t]].filter(Boolean).map(function (x) { return x.name; }).join(' + ');
     };
 
     var blocks = [], factors = [], blockSpecs = [];
@@ -679,7 +692,7 @@
     var weakest = null;
     factors.forEach(function (x) { if (x.rate !== null && (!weakest || x.rate < weakest.rate)) weakest = x; });
     return { turns: n, value: value, base: base, global: G, problems: problems, notes: notes, placements: placements, cover: cover,
-      kills: kills, sends: sends, buffs: buffs, ebuffs: ebuffs, kfails: kfails, sfails: sfails, extras: extras, splits: splits,
+      kills: kills, sends: sends, buffs: buffs, ebuffs: ebuffs, kfails: kfails, sfails: sfails, counters: counters, extras: extras, splits: splits,
       blocks: blocks, factors: factors, weakest: weakest, globalTable: globalTable };
   }
 
@@ -697,7 +710,7 @@
     ensureTurns(plan, Math.min(MAX_TURNS, end + 1));
   }
 
-  var PER_TURN = ['kill', 'split', 'send', 'buff', 'ebuff', 'kfail', 'sfail', 'extra'];
+  var PER_TURN = ['kill', 'split', 'send', 'buff', 'ebuff', 'kfail', 'sfail', 'extra', 'counter'];
 
   function ensureTurns(plan, n) {
     while (plan.turns < n) {

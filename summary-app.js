@@ -451,6 +451,7 @@
         let xx = x + labelW;
         row.cells.forEach((c, ci) => {
           const cw = c.span * colW - gap;
+          if (c.blank) { xx += c.span * colW; return; }    // 这一回合没有这一行（例如没加反击）
           roundRect(ctx, xx, hy, cw, h - gap, 7);
           if (c.empty) {
             ctx.setLineDash([3, 3]);

@@ -15,8 +15,8 @@
   'use strict';
 
   var APP = 'Laplace NS';
-  var FORMAT = 6;                                        // 文件格式的版本：以后改格式时加 1，并继续能读旧版本（2 = v0.8 起伤害维度可以增减；3 = v0.9 起有送人组；4 = v1.0 起有 buff 组；5 = v1.1 起从者有受击要求；6 = v1.4 起送人组有「至少退场 n 人」、目标权重和特性，没有被攻击权重）
-  var COMPACT = 7;                                       // 紧凑格式（分享码）的版本，见 compact()
+  var FORMAT = 7;                                        // 文件格式的版本：以后改格式时加 1，并继续能读旧版本（2 = v0.8 起伤害维度可以增减；3 = v0.9 起有送人组；4 = v1.0 起有 buff 组；5 = v1.1 起从者有受击要求；6 = v1.4 起送人组有「至少退场 n 人」、目标权重和特性，没有被攻击权重；7 = v1.6 起方案里有反击）
+  var COMPACT = 8;                                       // 紧凑格式（分享码）的版本，见 compact()
   var MODES = ['atLeast', 'exactly', 'atMost'];          // 二项分布 buff：至少 / 恰好 / 至多
   var DECKS = ['BBBAQ', 'BBAAQ', 'BBAQQ', 'BAAQQ', 'BAAAQ', 'BAQQQ'];
   var ROLES = ['must', 'may', 'keep', 'immortal'];       // 送人组的从者角色：要退场 / 可以退场 / 不能退场 / 不会死
@@ -65,14 +65,15 @@
   }
 
   // ---------- 紧凑格式（分享码用）----------
-  // [7, 名称, 伤害组们, 发牌组们, 方案, 送人组们, buff 组们]；组用在数组里的位置（从 1 开始）互相引用，0 = 没有。
+  // [8, 名称, 伤害组们, 发牌组们, 方案, 送人组们, buff 组们]；组用在数组里的位置（从 1 开始）互相引用，0 = 没有。
   //   伤害组：[名称, [主目标各维度的均伤], HP, SL, [[AOE 1 各维度的均伤…, AOE 1 HP], …]]（末尾空的项省略）
   //   （版本 2 = v0.7 以前，主目标固定 4 维、AOE 目标 1 维：[名称, 4 张卡的均伤, HP, SL, [AOE 1 群体伤害, AOE 1 HP, …]]，仍然能读）
   //   发牌组：[名称, 人数 × 10 + 回合范围, 「配卡+纹章位」用 | 隔开, [[15 位选牌, 仅含位, 不能有位], …], 正在编辑第几种条件]
   //   方案：[回合数, 各回合的伤害组, [[第几回合, 发牌组], …], [分条件的回合, …], 各回合的送人组, 各回合的我方 buff 组, 各回合的敌方 buff 组,
-  //          各回合的「我方 buff 失败时」伤害组, 各回合的「敌方 buff 失败时」送人组, 各回合的额外 SL（[我方 buff, 击破, 敌方 buff, 送人, 发牌]（末尾的 0 省略）或 0）, 全局额外 SL]
+  //          各回合的「我方 buff 失败时」伤害组, 各回合的「敌方 buff 失败时」送人组, 各回合的额外 SL（[我方 buff, 击破, 敌方 buff, 送人, 发牌]（末尾的 0 省略）或 0）, 全局额外 SL,
+  //          各回合的反击（伤害组；0 = 没加反击，-1 = 加了反击、没放组）]
   //     分条件的回合：[第几回合, [各条件的伤害组], 其他, [各条件的送人组], 其他的送人组, [我方 buff 组], 其他的, [敌方 buff 组], 其他的,
-  //                    [我方 buff 失败时的伤害组], 其他的, [敌方 buff 失败时的送人组], 其他的]（末尾空的项省略）
+  //                    [我方 buff 失败时的伤害组], 其他的, [敌方 buff 失败时的送人组], 其他的, [各条件的反击伤害组], 其他的]（末尾空的项省略）
   //   buff 组：[名称, buff 们]；buff：[名称, 成功率, SL]（普通）或 [名称, 成功率, SL, 1, 判定次数, 命中次数, 至少 0 / 恰好 1 / 至多 2, 分别填 ? 1 : 0, [每次的成功率]]
   //   （版本 4 = v0.9，没有 buff 组，方案里没有 buff、失败时、额外 SL，仍然能读）
   //   送人组：[名称, 敌人们, 从者们, 有后备队友 ? 1 : 0, SL, 「可以退场」的从者里至少退场几人（0 = 不要求，省略）]
@@ -82,6 +83,7 @@
   //     从者：[角色（ROLES 里第几个，从 0 开始）, HP, 特性的位（特性 k = 第 k−1 位）, 开关位（1 嘲讽，2 战续血量分别填，4 受击要求）, 无敌次数, 战续次数, [各次战续的血量],
   //           [受击要求：[类型（B A Q 普通 宝具，从 0 开始）, 暴击（不限 暴击 不暴击）, 至少 0 / 恰好 1 / 至多 2, 次数]（末尾的 0 和空省略）…]]
   //           （受击要求没开、只有一条默认的空条目时省略）
+  //   （版本 7 = v1.4 ~ v1.5，方案里没有反击，仍然能读）
   //   （版本 6 = v1.1 ~ v1.3，送人组没有「至少退场」、目标权重，从者的第 3 项是被攻击权重，仍然能读）
   //   （版本 5 = v1.0，从者没有受击要求，仍然能读）
   //   （版本 3 = v0.8，没有送人组、方案里没有送人格，仍然能读）
@@ -227,7 +229,8 @@
           var cells = function (list, index) { return arr(list).map(function (id) { return index[id] || 0; }); };
           var row = [i, cells(sp.alts, kIndex), kIndex[sp.other] || 0, cells(sp.sends, sIndex), sIndex[sp.sendOther] || 0,
             cells(sp.buffs, bIndex), bIndex[sp.buffOther] || 0, cells(sp.ebuffs, bIndex), bIndex[sp.ebuffOther] || 0,
-            cells(sp.kfails, kIndex), kIndex[sp.kfailOther] || 0, cells(sp.sfails, sIndex), sIndex[sp.sfailOther] || 0];
+            cells(sp.kfails, kIndex), kIndex[sp.kfailOther] || 0, cells(sp.sfails, sIndex), sIndex[sp.sfailOther] || 0,
+            cells(sp.counters, kIndex), kIndex[sp.counterOther] || 0];
           while (row.length > 3 && none(row[row.length - 1])) row.pop();     // 前三项（第几回合、各条件的伤害组、其他）一定保留
           return row;
         }).filter(Boolean),
@@ -237,7 +240,8 @@
           var v = ['b', 'k', 'e', 's', 'd'].map(function (k) { return int(x[k], 0, 99) || 0; });
           return v.some(Boolean) ? trim(v, zero) : 0;
         }), zero),
-        int(plan.global, 0, 99) || 0];
+        int(plan.global, 0, 99) || 0,
+        trim(arr(plan.counter).map(function (id) { return typeof id === 'string' ? kIndex[id] || -1 : 0; }), zero)];
       trim(C, function (v) { return v === 0 || (Array.isArray(v) && !v.length); });
     }
     return [COMPACT, str(file.name), K, D, C, sendGroups.map(compactSend), buffGroups.map(compactBuff)];
@@ -246,7 +250,7 @@
   /** 紧凑格式 → { name, data }（结构和页面的一样；读进页面后还会经过各页面自己的检查） */
   function expand(a) {
     if (Array.isArray(a) && a[0] > COMPACT) throw new Error('这个分享码来自更新的版本，请先刷新网页、更新到最新版再导入');
-    if (!Array.isArray(a) || [2, 3, 4, 5, 6, 7].indexOf(a[0]) < 0 || !Array.isArray(a[2]) || !Array.isArray(a[3])) throw new Error('无法识别：分享码不完整或已损坏');
+    if (!Array.isArray(a) || [2, 3, 4, 5, 6, 7, 8].indexOf(a[0]) < 0 || !Array.isArray(a[2]) || !Array.isArray(a[3])) throw new Error('无法识别：分享码不完整或已损坏');
     var v2 = a[0] === 2;
     var kill = a[2].map(function (r, i) {
       r = Array.isArray(r) ? r : [];
@@ -296,7 +300,7 @@
       var did = function (x) { var i = int(x, 1, deal.length); return i ? deal[i - 1].id : null; };
       var sid = function (x) { var i = int(x, 1, send.length); return i ? send[i - 1].id : null; };
       var bid = function (x) { var i = int(x, 1, buff.length); return i ? buff[i - 1].id : null; };
-      var plan = { turns: n, kill: [], deal: [], split: [], send: [], buff: [], ebuff: [], kfail: [], sfail: [], extra: [], global: int(c[10], 0, 99) || 0 };
+      var plan = { turns: n, kill: [], deal: [], split: [], send: [], buff: [], ebuff: [], kfail: [], sfail: [], counter: [], extra: [], global: int(c[10], 0, 99) || 0 };
       for (var t = 0; t < n; t++) {
         plan.kill.push(kid((c[1] || [])[t]));
         plan.split.push(null);
@@ -305,6 +309,8 @@
         plan.ebuff.push(bid(arr(c[6])[t]));
         plan.kfail.push(kid(arr(c[7])[t]));
         plan.sfail.push(sid(arr(c[8])[t]));
+        var ct = arr(c[11])[t];                          // 版本 8 起有反击：0 = 没加，-1 = 加了、没放组
+        plan.counter.push(ct === -1 ? '' : kid(ct) || (int(ct, 1, 9999) ? '' : null));
         var x = arr(arr(c[9])[t]);
         plan.extra.push(x.length ? { d: int(x[4], 0, 99) || 0, b: int(x[0], 0, 99) || 0, k: int(x[1], 0, 99) || 0, e: int(x[2], 0, 99) || 0, s: int(x[3], 0, 99) || 0 } : null);
       }
@@ -316,7 +322,8 @@
         var alts = (Array.isArray(s[1]) ? s[1] : []).slice(0, 5).map(kid);
         var each = function (j, f) { return alts.map(function (x, k) { return f(arr(s[j])[k]); }); };
         plan.split[s[0]] = { alts: alts, other: kid(s[2]), sends: each(3, sid), sendOther: sid(s[4]), buffs: each(5, bid), buffOther: bid(s[6]),
-          ebuffs: each(7, bid), ebuffOther: bid(s[8]), kfails: each(9, kid), kfailOther: kid(s[10]), sfails: each(11, sid), sfailOther: sid(s[12]) };
+          ebuffs: each(7, bid), ebuffOther: bid(s[8]), kfails: each(9, kid), kfailOther: kid(s[10]), sfails: each(11, sid), sfailOther: sid(s[12]),
+          counters: each(13, kid), counterOther: kid(s[14]) };
       });
       combo = plan;
     }
@@ -377,13 +384,14 @@
     var mark = function (set, list) { arr(list).forEach(function (id) { if (id) { set[id] = any = true; } }); };
     mark(kill, plan.kill);
     mark(kill, plan.kfail);
+    mark(kill, plan.counter);
     mark(send, plan.send);
     mark(send, plan.sfail);
     mark(buff, plan.buff);
     mark(buff, plan.ebuff);
     (plan.split || []).forEach(function (sp) {
       if (!sp) return;
-      mark(kill, arr(sp.alts).concat(sp.other, arr(sp.kfails), sp.kfailOther));
+      mark(kill, arr(sp.alts).concat(sp.other, arr(sp.kfails), sp.kfailOther, arr(sp.counters), sp.counterOther));
       mark(send, arr(sp.sends).concat(sp.sendOther, arr(sp.sfails), sp.sfailOther));
       mark(buff, arr(sp.buffs).concat(sp.buffOther, arr(sp.ebuffs), sp.ebuffOther));
     });

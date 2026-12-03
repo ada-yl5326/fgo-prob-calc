@@ -702,7 +702,7 @@ button:disabled { opacity: 0.4; cursor: default; }
 .timeline .tl-slot { padding: 2px 4px; font-size: 11px; }
 .tl-fail { display: flex; flex-direction: column; gap: 2px; }
 .tl-fail-label { font-size: 10px; font-weight: 600; color: var(--muted); }
-.tl-cell > .tl-xsl { flex: none; padding: 1px 2px; font-size: 10px; line-height: 1.4; color: var(--muted); border: 1px dashed var(--border); border-radius: 6px; background: transparent; }
+.tl-cell > .tl-xsl, .tl-cell > .tl-mini { flex: none; padding: 1px 2px; font-size: 10px; line-height: 1.4; color: var(--muted); border: 1px dashed var(--border); border-radius: 6px; background: transparent; }
 .tl-cell > .tl-xsl.set { color: var(--accent); border-style: solid; border-color: var(--accent); font-weight: 600; }
 .tl-cell > .tl-xsl.on { box-shadow: 0 0 0 2px var(--focus); }
 .tl-deal-xsl { margin-top: 3px; }
@@ -765,9 +765,9 @@ button:disabled { opacity: 0.4; cursor: default; }
 .tl-merge { padding: 1px 8px; font-size: 11px; }
 .combo-factors .mix-detail { display: block; padding: 2px 0 4px 12px; border-top: 0; font-size: 12px; color: var(--muted); }
 .combo-factors .mix-note { color: var(--gold); }
-.tl-slot.target, .tl-item.target, .drop-kill [data-slot="kill"], .drop-deal [data-slot="deal"], .drop-send [data-slot="send"],
+.tl-slot.target, .tl-item.target, .drop-kill [data-slot="kill"], .drop-kill [data-slot="counter"], .drop-deal [data-slot="deal"], .drop-send [data-slot="send"],
 .drop-buff [data-slot="buff"], .drop-buff [data-slot="ebuff"] { border-color: var(--accent); }
-.tl-slot.target, .drop-kill .tl-slot[data-slot="kill"], .drop-deal .tl-slot[data-slot="deal"], .drop-send .tl-slot[data-slot="send"],
+.tl-slot.target, .drop-kill .tl-slot[data-slot="kill"], .drop-kill .tl-slot[data-slot="counter"], .drop-deal .tl-slot[data-slot="deal"], .drop-send .tl-slot[data-slot="send"],
 .drop-buff .tl-slot[data-slot="buff"], .drop-buff .tl-slot[data-slot="ebuff"] { color: var(--accent); background: var(--accent-soft); }
 .drop-hover { box-shadow: 0 0 0 3px var(--focus); background: var(--accent-soft) !important; }
 .turn-bar { display: flex; align-items: center; gap: 8px; margin-top: 10px; }
