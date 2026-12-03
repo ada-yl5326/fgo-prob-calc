@@ -1,4 +1,4 @@
-// 击破概率页「从 Laplace 截图导入」：选战斗记录截图 → 在本机识别（Tesseract.js，第一次用时下载）→ 预览每次攻击的伤害组
+// 击破概率页「从 Laplace 截图导入」：选战斗记录截图 → 在本机识别（Tesseract.js，第一次用时下载）→ 预览每回合（和反击）的伤害组
 // → 勾选的各生成一个伤害组。读图、拼组的规则在 laplace-shot.js。
 (function () {
   'use strict';
@@ -98,7 +98,7 @@
     wrap.className = 'modal';
     wrap.innerHTML = '<div class="modal-box lp-box" role="dialog" aria-modal="true" aria-labelledby="lpTitle">' +
       '<div class="modal-text" id="lpTitle">从 Laplace 截图导入</div>' +
-      '<div class="lp-tip">Laplace 战斗记录的截图（打开显示详情；单栏、双栏，深色、浅色都可以）。每次攻击（一回合的出卡；巴泽特这类在敌方回合的反击每次单独算）生成一个伤害组，' +
+      '<div class="lp-tip">Laplace 战斗记录的截图（打开显示详情；单栏、双栏，深色、浅色都可以）。每回合的出卡生成一个伤害组；巴泽特这类在敌方行动阶段的反击，同一回合的合成另一个伤害组（「回合 N 反击」）。' +
       '挨卡最多的敌人作主目标，其他被打到的敌人作 AOE 目标；均伤 = 伤害 ÷ 随机数（默认 0.9）。' +
       '截图里分不出固伤，固伤会被多算约 11%。图片只在本机识别，不会上传。</div>' +
       '<div class="modal-files"><label class="modal-file"><input type="file" hidden accept="image/*" multiple><span>选择截图</span></label></div>' +
@@ -139,7 +139,7 @@
               (done, total) => say('正在识别' + (files.length > 1 ? '第 ' + (f + 1) + ' 张' : '') + '：' + done + ' / ' + total + ' 格'));
             const found = LS.buildTurns(shot.records);
             if (!found.length) throw new Error('没有找到伤害记录：请打开 Laplace 截图设置里的「显示详情」');
-            found.forEach((t) => { t.name = prefix + '攻击 ' + t.turn; turns.push(t); });
+            found.forEach((t) => { t.name = prefix + '回合 ' + t.turn + (t.extra ? ' 反击' : ''); turns.push(t); });
           } catch (e) {
             errors.push(prefix + ((e && e.message) || '读取失败'));
           }
@@ -151,7 +151,7 @@
       if (closed) return;
       list.innerHTML = turns.map(turnHtml).join('');
       const bad = turns.filter((t) => t.problems.length).length;
-      say(errors.length ? errors.join('\n') : turns.length + ' 次攻击' + (bad ? '，其中 ' + bad + ' 个需要检查（默认不导入）' : '，全部核对无误'), errors.length > 0);
+      say(errors.length ? errors.join('\n') : turns.length + ' 个伤害组' + (bad ? '，其中 ' + bad + ' 个需要检查（默认不导入）' : '，全部核对无误'), errors.length > 0);
       refreshButton();
     }
 

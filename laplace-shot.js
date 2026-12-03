@@ -4,8 +4,9 @@
  * （名字、HP 打完后的血量、DMG 伤害、RNG 随机数（不是 0.9 时才有）、NP、Star、Overkill），右边一栏是出卡的从者。
  *
  * 步骤：找格子的边框竖线（左框、分隔线、右框；双栏时每栏一组）→ 沿分隔线找出每个格子的上下边 → 每个敌人栏只留白字和红字，
- *     交给文字识别（OCR，由调用方提供）→ 读出 HP、DMG、RNG → 中间没有字（「攻击:」标题等）隔开的几个格子是同一次攻击 → 每次攻击拼成一个伤害组。
- * 敌人的血量：这次攻击第一次挨打前的 HP = 打完后的 HP + DMG；同一敌人后面每张卡的 HP 必须正好减去 DMG（核对识别结果）。
+ *     交给文字识别（OCR，由调用方提供）→ 读出 HP、DMG、RNG → 中间没有字（「攻击:」标题等）隔开的几个格子是同一次攻击 →
+ *     每回合我方出卡拼成一个伤害组，同一回合后面的反击（巴泽特这类）合成另一个伤害组（见 groupAttacks）。
+ * 敌人的血量：这一组第一次挨打前的 HP = 打完后的 HP + DMG；同一敌人后面每张卡的 HP 必须正好减去 DMG（核对识别结果）。
  * 均伤 = DMG ÷ 随机数（默认 0.9），向上保留两位小数，保证 ⌊随机数 × 均伤⌋ = DMG。
  */
 (function (root) {
@@ -94,31 +95,43 @@
   }
 
   /**
-   * 栏里 [y0, y1) 这几行（左框到右框之间）有没有字：两个格子之间有字 = 中间隔着「攻击:」标题、技能记录等，是另一次攻击。
-   * 有字的行 = 至少 3 个像素和这一行的底色（中位数）亮度差 80 以上，或者颜色很鲜艳（红点、头像）；
-   * 格子的灰色边框和底色只差 20 ~ 40，不算。有字的行有 3 行以上才算有字
+   * 栏里 [y0, y1) 这几行（左框到右框之间）的字：返回 { text: 有没有字, turn: 有没有「回合 N」「Wave N」那样的行 }。
+   *   text：两个格子之间有字 = 中间隔着「攻击:」标题、技能记录等，是另一次攻击；
+   *   turn：「回合 N」「Wave N」是一行居中的短字（左边没有圆点；宽不到栏宽的 20%，高不到 5%），其他记录（技能、「攻击:」）都从左边的圆点开始；
+   *   敌方攻击的格子里一栏一栏的字、头像都不在正中间，或者连起来太宽、太高。
+   * 有字的像素 = 和这一行的底色（中位数）亮度差 80 以上，或者颜色很鲜艳（圆点、头像）；格子的灰色边框和底色只差 20 ~ 40，不算。
+   * 一行字 = 连着的（中间断开不超过 2 像素）有 2 个以上有字像素的像素行，有 3 行以上才算
    */
-  function hasText(img, frame, y0, y1) {
-    var w = img.width, d = img.data, x0 = frame.left + 4, x1 = frame.right - 4, rows = 0;
+  function gapInfo(img, frame, y0, y1) {
+    var w = img.width, d = img.data, x0 = frame.left + 4, x1 = frame.right - 4, fw = frame.right - frame.left;
+    var mid = (frame.left + frame.right) / 2, out = { text: false, turn: false }, cur = null;
+    var finish = function () {
+      if (!cur || cur.end - cur.start < 3) return;
+      out.text = true;
+      if (cur.xr - cur.xl < fw * 0.2 && cur.end - cur.start < fw * 0.05 && Math.abs((cur.xl + cur.xr) / 2 - mid) < fw * 0.05) out.turn = true;
+    };
     y0 = Math.max(0, y0); y1 = Math.min(img.height, y1);
     for (var y = y0; y < y1; y++) {
       var ls = [];
       for (var x = x0; x < x1; x += 2) ls.push(lum(d, (y * w + x) * 4));
-      var sorted = ls.slice().sort(function (a, b) { return a - b; }), bg = sorted[sorted.length >> 1], ink = 0;
-      for (var k = 0; k < ls.length && ink < 3; k++) {
+      var sorted = ls.slice().sort(function (a, b) { return a - b; }), bg = sorted[sorted.length >> 1], ink = 0, xl = -1, xr = -1;
+      for (var k = 0; k < ls.length; k++) {
         var i = (y * w + x0 + k * 2) * 4, chroma = Math.max(d[i], d[i + 1], d[i + 2]) - Math.min(d[i], d[i + 1], d[i + 2]);
-        if (Math.abs(ls[k] - bg) >= 80 || chroma >= 80) ink++;
+        if (Math.abs(ls[k] - bg) >= 80 || chroma >= 80) { ink++; if (xl < 0) xl = x0 + k * 2; xr = x0 + k * 2; }
       }
-      if (ink >= 3 && ++rows >= 3) return true;
+      if (ink < 2) continue;
+      if (cur && y - cur.end <= 2) { cur.end = y + 1; cur.xl = Math.min(cur.xl, xl); cur.xr = Math.max(cur.xr, xr); }
+      else { finish(); cur = { start: y, end: y + 1, xl: xl, xr: xr }; }
     }
-    return false;
+    finish();
+    return out;
   }
 
   /**
-   * 找卡的格子：返回每一栏 [{ left, divider, right, boxes: [[上, 下), ...], breaks: [这个格子上面有没有字], tail: 最后一个格子下面有没有字 }]
+   * 找卡的格子：返回每一栏 [{ left, divider, right, boxes: [[上, 下), ...], gaps: [这个格子上面的字（见 gapInfo）], tail: 最后一个格子下面的字 }]
    * （从左到右；双栏截图两栏都可能有记录）；找不到时抛出带说明的错误。
    * 三条竖线里，左框到分隔线是三个敌人位置，分隔线到右框是出卡的从者（宽度约为一个敌人位置）。
-   * breaks、tail 用来分出每次攻击（见 readShot）：同一次攻击的几张卡，格子之间没有字。
+   * gaps、tail 用来分出每次攻击、每个回合（见 readShot）：同一次攻击的几张卡，格子之间没有字。
    */
   function findColumns(img) {
     var w = img.width, h = img.height, mask = lineMask(img);
@@ -180,11 +193,11 @@
         return on >= (b[1] - b[0]) * 0.6;
       });
       var col = { left: xs[0], divider: xs[1], right: xs[2], boxes: boxes };
-      col.breaks = boxes.map(function (b, k) { return hasText(img, col, k ? boxes[k - 1][1] + margin : 0, b[0] - margin); });
-      col.tail = boxes.length ? hasText(img, col, boxes[boxes.length - 1][1] + margin, h) : true;
+      col.gaps = boxes.map(function (b, k) { return gapInfo(img, col, k ? boxes[k - 1][1] + margin : 0, b[0] - margin); });
+      col.tail = boxes.length ? gapInfo(img, col, boxes[boxes.length - 1][1] + margin, h) : { text: true, turn: false };
       return col;
     }).filter(function (col) { return col.boxes.length; });
-    return columns.length ? columns : [{ left: pick[0], divider: pick[1], right: pick[2], boxes: [], breaks: [], tail: true }];
+    return columns.length ? columns : [{ left: pick[0], divider: pick[1], right: pick[2], boxes: [], gaps: [], tail: { text: true, turn: false } }];
   }
 
   /** 第 slot 个敌人位置（0 ~ 2）在格子 box 里的范围 { x, y, width, height } */
@@ -368,20 +381,49 @@
   var VARIANTS = ['plain', 'ink'];
 
   /**
+   * 把各栏的格子（findColumns）分成伤害组，返回 where[栏][格子] = { group: 第几组（从 1 起）, turn: 第几回合, extra: 是不是反击组, card: 组里第几张卡 }。
+   * 先分出每次攻击：和前一个格子之间有字（「攻击:」标题等）就是新的一次攻击；双栏时左栏最后一个格子下面、右栏第一个格子上面都没有字 = 同一次攻击被分到了两栏。
+   * 再分回合：中间有「回合 N」「Wave N」那一行 = 新的回合。每回合第一次攻击是我方出卡，自己一组（「回合 N」）；
+   * 同一回合后面的攻击（巴泽特这类在敌方行动阶段的反击）合成一组（「回合 N 反击」）。
+   * 没认出「回合」那一行时，有 3 张卡以上的攻击也算新回合的出卡（一回合只出一次卡；反击只有一张）。
+   */
+  function groupAttacks(columns) {
+    var attacks = [], cur = null;
+    columns.forEach(function (col, c) {
+      col.boxes.forEach(function (box, k) {
+        var gap = k || c === 0 ? col.gaps[k] : { text: columns[c - 1].tail.text || col.gaps[0].text, turn: columns[c - 1].tail.turn || col.gaps[0].turn };
+        if (!cur || (k || c) && gap.text) attacks.push(cur = { boxes: [], turnLine: gap.turn });
+        cur.boxes.push([c, k]);
+      });
+    });
+    var where = columns.map(function () { return []; }), group = 0, turn = 0, extraGroup = 0, card = 0, at = null;
+    attacks.forEach(function (a, n) {
+      if (n === 0 || a.turnLine || a.boxes.length >= 3) {
+        group++; turn++; extraGroup = 0; card = 0;
+        at = { group: group, turn: turn, extra: false };
+      } else if (!extraGroup) {
+        extraGroup = ++group; card = 0;
+        at = { group: group, turn: turn, extra: true };
+      }
+      a.boxes.forEach(function (b) { where[b[0]][b[1]] = { group: at.group, turn: at.turn, extra: at.extra, card: ++card }; });
+    });
+    return where;
+  }
+
+  /**
    * 读一张截图。ocr(image, scale, kind) → Promise<文字>：image 是一行字（白底黑字），scale = 识别前建议放大的倍数，
    * kind = 'hp'（只有 HP 和数字、负号、逗号）或 'red'（DMG / RNG 和数字、逗号、小数点、*）。progress(done, total) 可省略。
    * 每一栏用两种图各识别一次（见 cellLines），结果不一样时再放大认一次（还分不出多数时再认第四次）；在 buildTurns 里按血量核对、多数挑出对得上的那个。
    * 出卡一栏的总伤害也认两次（totals），用来核对各敌人的伤害之和（每个敌人挨的第一张卡，血量链核对不到）。
-   * 每个格子记下是第几次攻击（attack，从 1 起）：和前一个格子之间有字（「攻击:」标题等）就是新的一次攻击；
-   * 双栏时左栏最后一个格子下面、右栏第一个格子上面都没有字 = 同一次攻击被分到了两栏。没打到敌人的格子也算（不然前后两张卡会被当成两次攻击），只是不放进 records。
-   * 返回 Promise<{ columns, records: [{ top, bottom, column, attack, totals: [总伤害 | null], cells: [{ slot: 1 ~ 3, candidates: [{ hp, dmg, random, rngMissing, text }] }] }] }>
+   * 每个格子记下属于哪个伤害组（见 groupAttacks）：group（从 1 起）、turn（第几回合）、extra（是不是这回合的反击）、card（组里第几张卡）。
+   * 没打到敌人的格子也算（不然前后两张卡会被当成两次攻击），只是不放进 records。
+   * 返回 Promise<{ columns, records: [{ top, bottom, column, group, turn, extra, card, totals: [总伤害 | null], cells: [{ slot: 1 ~ 3, candidates: [{ hp, dmg, random, rngMissing, text }] }] }] }>
    */
   function readShot(img, ocr, progress) {
-    var columns = findColumns(img), jobs = [], records = [], attack = 0, card = 0;
+    var columns = findColumns(img), jobs = [], records = [], where = groupAttacks(columns);
     columns.forEach(function (frame, c) {
       frame.boxes.forEach(function (box, k) {
-        if (k ? frame.breaks[k] : (c === 0 || frame.breaks[0] || columns[c - 1].tail)) { attack++; card = 0; }
-        var rec = { top: box[0], bottom: box[1], column: c, attack: attack, card: ++card, cells: [], totals: [] };
+        var g = where[c][k], rec = { top: box[0], bottom: box[1], column: c, group: g.group, turn: g.turn, extra: g.extra, card: g.card, cells: [], totals: [] };
         records.push(rec);
         var any = false;
         for (var s = 0; s < SLOTS; s++) {
@@ -515,9 +557,9 @@
   var fmt = function (n) { return Number(n).toLocaleString('en-US'); };
 
   /**
-   * 识别结果 → 每次攻击一个伤害组（records[i].attack 一样的连在一起；一回合的出卡是一次攻击，巴泽特这类在敌方回合的反击每次单独算一次）。
-   * records[i].card = 这是这次攻击的第几张卡（没打到敌人的卡也数；没有时按 records 里的顺序数）。
-   * 返回 [{ turn: 第几次攻击, problems: [要检查的地方], notes: [提示], targets: [{ slot, life, hp, end, dims: [{ dmg, random, avg }] }], data: 伤害组数据 }]；
+   * 识别结果 → 伤害组（records[i].group 一样的连在一起，见 groupAttacks：每回合我方出卡一组，同一回合的反击合成一组）。
+   * records[i].card = 组里第几张卡（没打到敌人的卡也数；没有时按 records 里的顺序数）；turn、extra 照抄（没有时 turn = 第几组）。
+   * 返回 [{ turn: 第几回合, extra: 是不是反击组, problems: [要检查的地方], notes: [提示], targets: [{ slot, life, hp, end, dims: [{ dmg, random, avg }] }], data: 伤害组数据 }]；
    * targets[0] 是主目标（挨的卡最多；一样多时取血量多的），其余是 AOE 其他目标。
    * 同一位置的敌人打死以后又有了血（复活、回合中换下一条血）：后面的卡算另一个目标（life = 2、3…），写进 notes
    */
@@ -525,7 +567,7 @@
     var turns = [];
     records.forEach(function (r) {
       var last = turns[turns.length - 1];
-      if (last && last[0].attack === r.attack) last.push(r);
+      if (last && last[0].group === r.group) last.push(r);
       else turns.push([r]);
     });
     return turns.map(function (recs, t) {
@@ -576,13 +618,13 @@
       });
       targets.sort(function (a, b) { return b.dims.length - a.dims.length || b.hp - a.hp || a.slot - b.slot || a.life - b.life; });
       targets.forEach(function (e) { if (e.hp <= 0) problems.push('位置 ' + e.slot + '：挨打前的血量 ' + fmt(e.hp) + ' 不是正数，有数字认错了'); });
-      if (!targets.length) problems.push('这次攻击没有认出任何伤害');
+      if (!targets.length) problems.push('这一组没有认出任何伤害');
       var dims = function (e) { return e.dims.map(function (d) { return String(d.avg); }); };
       var data = targets.length ? {
         cards: dims(targets[0]), hp: String(targets[0].hp), sl: '',
         aoe: targets.slice(1).map(function (e) { return { cards: dims(e), hp: String(e.hp) }; }),
       } : null;
-      return { turn: t + 1, problems: problems, notes: notes, targets: targets, data: data };
+      return { turn: recs[0].turn || t + 1, extra: !!recs[0].extra, problems: problems, notes: notes, targets: targets, data: data };
     });
   }
 
