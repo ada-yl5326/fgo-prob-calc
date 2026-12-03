@@ -1,11 +1,11 @@
 /*
  * 读 Laplace（Chaldea 的战斗模拟）战斗记录截图里的伤害（「从 Laplace 截图导入」用）。不依赖页面：网页、Node 测试都能用。
- * 截图要求：战斗记录打开显示详情；单栏、双栏（左边关卡和队伍、右边记录），深色、浅色外观都可以。每张卡是一个带边框的格子：左边三栏是三个敌人位置
+ * 截图要求：战斗记录打开显示详情；单栏、双栏（两栏都可以有记录），深色、浅色外观都可以。每张卡是一个带边框的格子：左边三栏是三个敌人位置
  * （名字、HP 打完后的血量、DMG 伤害、RNG 随机数（不是 0.9 时才有）、NP、Star、Overkill），右边一栏是出卡的从者。
  *
- * 步骤：找格子的边框竖线（左框、分隔线、右框）→ 沿分隔线找出每个格子的上下边 → 每个敌人栏只留白字和红字，
- *     交给文字识别（OCR，由调用方提供）→ 读出 HP、DMG、RNG → 相邻的格子是同一回合 → 每回合拼成一个伤害组。
- * 敌人的血量：这回合第一次挨打前的 HP = 打完后的 HP + DMG；同一敌人后面每张卡的 HP 必须正好减去 DMG（核对识别结果）。
+ * 步骤：找格子的边框竖线（左框、分隔线、右框；双栏时每栏一组）→ 沿分隔线找出每个格子的上下边 → 每个敌人栏只留白字和红字，
+ *     交给文字识别（OCR，由调用方提供）→ 读出 HP、DMG、RNG → 中间没有字（「攻击:」标题等）隔开的几个格子是同一次攻击 → 每次攻击拼成一个伤害组。
+ * 敌人的血量：这次攻击第一次挨打前的 HP = 打完后的 HP + DMG；同一敌人后面每张卡的 HP 必须正好减去 DMG（核对识别结果）。
  * 均伤 = DMG ÷ 随机数（默认 0.9），向上保留两位小数，保证 ⌊随机数 × 均伤⌋ = DMG。
  */
 (function (root) {
@@ -94,12 +94,35 @@
   }
 
   /**
-   * 找卡的格子：返回 { left, divider, right, boxes: [[上, 下), ...] }；找不到时抛出带说明的错误。
-   * 三条竖线里，左框到分隔线是三个敌人位置，分隔线到右框是出卡的从者（宽度约为一个敌人位置）。
+   * 栏里 [y0, y1) 这几行（左框到右框之间）有没有字：两个格子之间有字 = 中间隔着「攻击:」标题、技能记录等，是另一次攻击。
+   * 有字的行 = 至少 3 个像素和这一行的底色（中位数）亮度差 80 以上，或者颜色很鲜艳（红点、头像）；
+   * 格子的灰色边框和底色只差 20 ~ 40，不算。有字的行有 3 行以上才算有字
    */
-  function findBoxes(img) {
+  function hasText(img, frame, y0, y1) {
+    var w = img.width, d = img.data, x0 = frame.left + 4, x1 = frame.right - 4, rows = 0;
+    y0 = Math.max(0, y0); y1 = Math.min(img.height, y1);
+    for (var y = y0; y < y1; y++) {
+      var ls = [];
+      for (var x = x0; x < x1; x += 2) ls.push(lum(d, (y * w + x) * 4));
+      var sorted = ls.slice().sort(function (a, b) { return a - b; }), bg = sorted[sorted.length >> 1], ink = 0;
+      for (var k = 0; k < ls.length && ink < 3; k++) {
+        var i = (y * w + x0 + k * 2) * 4, chroma = Math.max(d[i], d[i + 1], d[i + 2]) - Math.min(d[i], d[i + 1], d[i + 2]);
+        if (Math.abs(ls[k] - bg) >= 80 || chroma >= 80) ink++;
+      }
+      if (ink >= 3 && ++rows >= 3) return true;
+    }
+    return false;
+  }
+
+  /**
+   * 找卡的格子：返回每一栏 [{ left, divider, right, boxes: [[上, 下), ...], breaks: [这个格子上面有没有字], tail: 最后一个格子下面有没有字 }]
+   * （从左到右；双栏截图两栏都可能有记录）；找不到时抛出带说明的错误。
+   * 三条竖线里，左框到分隔线是三个敌人位置，分隔线到右框是出卡的从者（宽度约为一个敌人位置）。
+   * breaks、tail 用来分出每次攻击（见 readShot）：同一次攻击的几张卡，格子之间没有字。
+   */
+  function findColumns(img) {
     var w = img.width, h = img.height, mask = lineMask(img);
-    var minRun = Math.round(w * 0.15);
+    var minRun = Math.round(w * 0.08);
     var best = new Int32Array(w);
     for (var x = 1; x < w - 1; x++) {
       var run = 0, max = 0;
@@ -133,21 +156,35 @@
       if (t.len >= best * 0.9 && (!pick || t.xs[2] - t.xs[0] < pick[2] - pick[0])) pick = t.xs;
     });
     if (!pick) throw new Error('没有找到伤害记录的格子：请用 Laplace 战斗记录的截图，并打开显示详情');
-    var minBox = Math.round((pick[2] - pick[0]) * 0.07);
-    var boxes = [];
-    columnRuns(mask, w, h, pick, minBox).forEach(function (run) {
-      splitAtBorders(img, pick, run, minBox).forEach(function (b) { boxes.push(b); });
+    // 双栏截图的另一栏：格子一样宽（左框、分隔线、右框的间距都一样），左右和已经找到的栏不重叠；竖线短一些也行（那一栏的格子可能都比较矮）
+    var picks = [pick], tol = Math.max(3, Math.round((pick[2] - pick[0]) * 0.02));
+    triples.slice().sort(function (p, q) { return q.len - p.len; }).forEach(function (t) {
+      var xs = t.xs;
+      if (Math.abs(xs[2] - xs[0] - (pick[2] - pick[0])) > tol || Math.abs(xs[1] - xs[0] - (pick[1] - pick[0])) > tol) return;
+      if (picks.every(function (p) { return xs[2] < p[0] || xs[0] > p[2]; })) picks.push(xs);
     });
-    // 只要分隔线在这个位置的格子（我方出卡）；敌方攻击的格子分隔线在左边（左边一栏是出手的敌人），不要
-    boxes = boxes.filter(function (b) {
-      var on = 0;
-      for (var y = b[0]; y < b[1]; y++) {
-        var i = y * w + pick[1];
-        if (mask[i] || mask[i - 1] || mask[i + 1]) on++;
-      }
-      return on >= (b[1] - b[0]) * 0.6;
-    });
-    return { left: pick[0], divider: pick[1], right: pick[2], boxes: boxes };
+    picks.sort(function (p, q) { return p[0] - q[0]; });
+    var minBox = Math.round((pick[2] - pick[0]) * 0.07), margin = Math.max(3, Math.round((pick[2] - pick[0]) * 0.012));
+    var columns = picks.map(function (xs) {
+      var boxes = [];
+      columnRuns(mask, w, h, xs, minBox).forEach(function (run) {
+        splitAtBorders(img, xs, run, minBox).forEach(function (b) { boxes.push(b); });
+      });
+      // 只要分隔线在这个位置的格子（我方出卡）；敌方攻击的格子分隔线在左边（左边一栏是出手的敌人），不要
+      boxes = boxes.filter(function (b) {
+        var on = 0;
+        for (var y = b[0]; y < b[1]; y++) {
+          var i = y * w + xs[1];
+          if (mask[i] || mask[i - 1] || mask[i + 1]) on++;
+        }
+        return on >= (b[1] - b[0]) * 0.6;
+      });
+      var col = { left: xs[0], divider: xs[1], right: xs[2], boxes: boxes };
+      col.breaks = boxes.map(function (b, k) { return hasText(img, col, k ? boxes[k - 1][1] + margin : 0, b[0] - margin); });
+      col.tail = boxes.length ? hasText(img, col, boxes[boxes.length - 1][1] + margin, h) : true;
+      return col;
+    }).filter(function (col) { return col.boxes.length; });
+    return columns.length ? columns : [{ left: pick[0], divider: pick[1], right: pick[2], boxes: [], breaks: [], tail: true }];
   }
 
   /** 第 slot 个敌人位置（0 ~ 2）在格子 box 里的范围 { x, y, width, height } */
@@ -333,23 +370,28 @@
   /**
    * 读一张截图。ocr(image, scale, kind) → Promise<文字>：image 是一行字（白底黑字），scale = 识别前建议放大的倍数，
    * kind = 'hp'（只有 HP 和数字、负号、逗号）或 'red'（DMG / RNG 和数字、逗号、小数点、*）。progress(done, total) 可省略。
-   * 每一栏用两种图各识别一次（见 cellLines），结果不一样时再放大认一次；在 buildTurns 里按血量核对、多数挑出对得上的那个。
+   * 每一栏用两种图各识别一次（见 cellLines），结果不一样时再放大认一次（还分不出多数时再认第四次）；在 buildTurns 里按血量核对、多数挑出对得上的那个。
    * 出卡一栏的总伤害也认两次（totals），用来核对各敌人的伤害之和（每个敌人挨的第一张卡，血量链核对不到）。
-   * 返回 Promise<{ frame, records: [{ top, bottom, totals: [总伤害 | null], cells: [{ slot: 1 ~ 3, candidates: [{ hp, dmg, random, rngMissing, text }] }] }] }>
+   * 每个格子记下是第几次攻击（attack，从 1 起）：和前一个格子之间有字（「攻击:」标题等）就是新的一次攻击；
+   * 双栏时左栏最后一个格子下面、右栏第一个格子上面都没有字 = 同一次攻击被分到了两栏。没打到敌人的格子也算（不然前后两张卡会被当成两次攻击），只是不放进 records。
+   * 返回 Promise<{ columns, records: [{ top, bottom, column, attack, totals: [总伤害 | null], cells: [{ slot: 1 ~ 3, candidates: [{ hp, dmg, random, rngMissing, text }] }] }] }>
    */
   function readShot(img, ocr, progress) {
-    var frame = findBoxes(img), jobs = [], records = [];
-    frame.boxes.forEach(function (box) {
-      var rec = { top: box[0], bottom: box[1], cells: [], totals: [] };
-      records.push(rec);
-      var any = false;
-      for (var s = 0; s < SLOTS; s++) {
-        var cell = cellImage(img, cellRect(frame, box, s));
-        if (cell.red >= 30) { jobs.push({ rec: rec, slot: s + 1, lines: cellLines(cell) }); any = true; }
-      }
-      if (any) jobs.push({ rec: rec, attacker: attackerLines(cellImage(img, attackerRect(frame, box))) });
+    var columns = findColumns(img), jobs = [], records = [], attack = 0, card = 0;
+    columns.forEach(function (frame, c) {
+      frame.boxes.forEach(function (box, k) {
+        if (k ? frame.breaks[k] : (c === 0 || frame.breaks[0] || columns[c - 1].tail)) { attack++; card = 0; }
+        var rec = { top: box[0], bottom: box[1], column: c, attack: attack, card: ++card, cells: [], totals: [] };
+        records.push(rec);
+        var any = false;
+        for (var s = 0; s < SLOTS; s++) {
+          var cell = cellImage(img, cellRect(frame, box, s));
+          if (cell.red >= 30) { jobs.push({ rec: rec, slot: s + 1, lines: cellLines(cell) }); any = true; }
+        }
+        if (any) jobs.push({ rec: rec, attacker: attackerLines(cellImage(img, attackerRect(frame, box))) });
+      });
     });
-    var done = 0, scale = Math.max(1, TEXT_FRAME / (frame.right - frame.left));
+    var done = 0, scale = Math.max(1, TEXT_FRAME / (columns[0].right - columns[0].left));
     var cellJobs = jobs.filter(function (j) { return !j.attacker; }).length;
     if (progress) progress(0, cellJobs);
     return jobs.reduce(function (p, job) {
@@ -362,26 +404,23 @@
         }, p);
       }
       var candidates = [];
-      return VARIANTS.reduce(function (q, variant) {
+      var readAs = function (variant, k) {                // 这一栏的几行用某种图（放大 k 倍）认一次，结果放进 candidates
         var texts = [];
         return job.lines.reduce(function (r, line) {
-          return r.then(function () { return ocr(line[variant], scale, line.kind); }).then(function (t) { texts.push(String(t).trim()); });
-        }, q).then(function () {
-          var text = texts.join('\n'), c = parseCell(text);
-          c.text = text;
-          candidates.push(c);
-        });
-      }, p).then(function () {
-        // 两种图认出的数字不一样：再放大一些认一次，三次里取多数（见 chooseChain）
-        var a = candidates[0], b = candidates[1];
-        if (a.hp === null || a.dmg === null || b.hp === null || b.dmg === null || (a.hp === b.hp && a.dmg === b.dmg)) return;
-        var texts = [];
-        return job.lines.reduce(function (r, line) {
-          return r.then(function () { return ocr(line.ink, scale * 1.5, line.kind); }).then(function (t) { texts.push(String(t).trim()); });
+          return r.then(function () { return ocr(line[variant], scale * k, line.kind); }).then(function (t) { texts.push(String(t).trim()); });
         }, Promise.resolve()).then(function () {
           var text = texts.join('\n'), c = parseCell(text);
           c.text = text;
           candidates.push(c);
+        });
+      };
+      return p.then(function () { return readAs('plain', 1); }).then(function () { return readAs('ink', 1); }).then(function () {
+        // 两种图认出的数字（HP、DMG、RNG）不一样：放大一些再认，取多数（见 chooseChain、optionsOf）；三次还分不出多数时，原图灰度放大再认一次
+        var a = candidates[0], b = candidates[1];
+        if (a.hp === null || a.dmg === null || b.hp === null || b.dmg === null || (a.hp === b.hp && a.dmg === b.dmg && a.random === b.random)) return;
+        return readAs('ink', 1.5).then(function () {
+          var opts = optionsOf(candidates), top = Math.max.apply(null, opts.map(function (o) { return o.votes; }));
+          if (opts.filter(function (o) { return o.votes === top; }).length > 1 || opts.some(function (o) { return o.rngConflict; })) return readAs('plain', 1.5);
         });
       }).then(function () {
         job.rec.cells.push({ slot: job.slot, candidates: candidates });
@@ -389,23 +428,41 @@
         if (progress) progress(done, cellJobs);
       });
     }, Promise.resolve()).then(function () {
-      return { frame: frame, records: records.filter(function (r) { return r.cells.length; }) };
+      return { columns: columns, records: records.filter(function (r) { return r.cells.length; }) };
     });
   }
 
-  /** 一栏的几种识别结果 → 不同的 (HP, DMG) 组合，每种记下认成这样的次数（votes） */
+  var inRange = function (r) { return r >= 0.9 && r <= 1.1; };
+
+  /**
+   * 一栏的几种识别结果 → 不同的 (HP, DMG) 组合，每种记下认成这样的次数（votes）。
+   * 随机数各次认得不一样时取多数；一样多时取在 0.9 ~ 1.1 之间的；还分不出来时取第一个，rngConflict 列出认出的几种（要检查）
+   */
   function optionsOf(candidates) {
     var list = [];
     candidates.forEach(function (x) {
       if (x.hp === null || x.dmg === null) return;
       var same = list.filter(function (y) { return y.hp === x.hp && y.dmg === x.dmg; })[0];
-      if (same) {
-        same.votes++;
-        if (same.random === null && x.random !== null) same.random = x.random;
-        if (!x.rngMissing) same.rngMissing = false;
-      } else list.push({ hp: x.hp, dmg: x.dmg, random: x.random, rngMissing: !!x.rngMissing, votes: 1, boxOk: false });
+      if (!same) list.push(same = { hp: x.hp, dmg: x.dmg, randoms: [], rngMissing: true, votes: 0, boxOk: false });
+      same.votes++;
+      if (x.random !== null) same.randoms.push(x.random);
+      if (!x.rngMissing) same.rngMissing = false;
     });
-    return list.length ? list : [{ hp: null, dmg: null, random: null, rngMissing: false, votes: 0, boxOk: false }];
+    list.forEach(function (o) {
+      var count = {}, top = [];
+      o.randoms.forEach(function (r) { count[r] = (count[r] || 0) + 1; });
+      o.randoms.forEach(function (r) {
+        if (top.indexOf(r) >= 0) return;
+        if (!top.length || count[r] > count[top[0]]) top = [r];
+        else if (count[r] === count[top[0]]) top.push(r);
+      });
+      if (top.some(inRange)) top = top.filter(inRange);
+      o.random = top.length ? top[0] : null;
+      o.rngConflict = top.length > 1 ? top : null;
+      if (o.random !== null) o.rngMissing = false;
+      delete o.randoms;
+    });
+    return list.length ? list : [{ hp: null, dmg: null, random: null, rngMissing: false, rngConflict: null, votes: 0, boxOk: false }];
   }
 
   /**
@@ -458,16 +515,17 @@
   var fmt = function (n) { return Number(n).toLocaleString('en-US'); };
 
   /**
-   * 识别结果 → 每回合一个伤害组。width = 截图宽度（判断两个格子之间的空隙算不算换了回合）。
-   * 返回 [{ turn, problems: [要检查的地方], notes: [提示], targets: [{ slot, life, hp, end, dims: [{ dmg, random, avg }] }], data: 伤害组数据 }]；
+   * 识别结果 → 每次攻击一个伤害组（records[i].attack 一样的连在一起；一回合的出卡是一次攻击，巴泽特这类在敌方回合的反击每次单独算一次）。
+   * records[i].card = 这是这次攻击的第几张卡（没打到敌人的卡也数；没有时按 records 里的顺序数）。
+   * 返回 [{ turn: 第几次攻击, problems: [要检查的地方], notes: [提示], targets: [{ slot, life, hp, end, dims: [{ dmg, random, avg }] }], data: 伤害组数据 }]；
    * targets[0] 是主目标（挨的卡最多；一样多时取血量多的），其余是 AOE 其他目标。
    * 同一位置的敌人打死以后又有了血（复活、回合中换下一条血）：后面的卡算另一个目标（life = 2、3…），写进 notes
    */
-  function buildTurns(records, width) {
-    var turns = [], gap = width * 0.05;
+  function buildTurns(records) {
+    var turns = [];
     records.forEach(function (r) {
       var last = turns[turns.length - 1];
-      if (last && r.top - last[last.length - 1].bottom < gap) last.push(r);
+      if (last && last[0].attack === r.attack) last.push(r);
       else turns.push([r]);
     });
     return turns.map(function (recs, t) {
@@ -475,14 +533,14 @@
       recs.forEach(function (r, card) {
         r.cells.forEach(function (c) {
           c._options = optionsOf(c.candidates || [{ hp: c.hp, dmg: c.dmg, random: c.random, rngMissing: false }]);
-          (chains[c.slot] = chains[c.slot] || []).push({ card: card, options: c._options, cell: c });
+          (chains[c.slot] = chains[c.slot] || []).push({ card: r.card || card + 1, options: c._options, cell: c });
         });
         markBoxSums(r.cells, r.totals || []);
       });
       Object.keys(chains).sort().forEach(function (slot) {
         var cells = chains[slot], e = null, lives = 0;
         chooseChain(cells).forEach(function (p, k) {
-          var c = p.pick, where = '第 ' + (cells[k].card + 1) + ' 张卡、位置 ' + slot;
+          var c = p.pick, where = '第 ' + cells[k].card + ' 张卡、位置 ' + slot;
           cells[k].cell._pick = c;
           if (c.hp === null) { problems.push(where + '：没认出 HP 或 DMG'); return; }
           var start = c.hp + c.dmg;
@@ -504,6 +562,7 @@
           e.end = c.hp;
           var random = c.random || DEFAULT_RANDOM;
           if (c.random === null && c.rngMissing) problems.push(where + '：没认出随机数（RNG），先按 0.9 算');
+          if (c.rngConflict) problems.push(where + '：随机数（RNG）几次认得不一样（' + c.rngConflict.join(' / ') + '），先按 ' + c.random + ' 算，请对照截图');
           if (random < 0.9 || random > 1.1) { problems.push(where + '：随机数 ' + random + ' 不在 0.9 ~ 1.1 之间'); random = DEFAULT_RANDOM; }
           e.dims.push({ dmg: c.dmg, random: random, avg: averageOf(c.dmg, random) });
         });
@@ -513,11 +572,11 @@
         var want = (r.totals || []).filter(function (x) { return x !== null; });
         if (!want.length || r.cells.some(function (c) { return !c._pick || c._pick.dmg === null; })) return;
         var sum = r.cells.reduce(function (s, c) { return s + c._pick.dmg; }, 0);
-        if (want.indexOf(sum) < 0) problems.push('第 ' + (card + 1) + ' 张卡：各位置的伤害加起来是 ' + fmt(sum) + '，出卡一栏的总伤害是 ' + fmt(want[0]) + '，有数字认错了');
+        if (want.indexOf(sum) < 0) problems.push('第 ' + (r.card || card + 1) + ' 张卡：各位置的伤害加起来是 ' + fmt(sum) + '，出卡一栏的总伤害是 ' + fmt(want[0]) + '，有数字认错了');
       });
       targets.sort(function (a, b) { return b.dims.length - a.dims.length || b.hp - a.hp || a.slot - b.slot || a.life - b.life; });
       targets.forEach(function (e) { if (e.hp <= 0) problems.push('位置 ' + e.slot + '：挨打前的血量 ' + fmt(e.hp) + ' 不是正数，有数字认错了'); });
-      if (!targets.length) problems.push('这一回合没有认出任何伤害');
+      if (!targets.length) problems.push('这次攻击没有认出任何伤害');
       var dims = function (e) { return e.dims.map(function (d) { return String(d.avg); }); };
       var data = targets.length ? {
         cards: dims(targets[0]), hp: String(targets[0].hp), sl: '',
@@ -527,7 +586,7 @@
     });
   }
 
-  var api = { chooseChain: chooseChain, parseTotal: parseTotal, attackerRect: attackerRect, attackerLines: attackerLines, findBoxes: findBoxes, cellRect: cellRect, cellImage: cellImage, cellLines: cellLines, parseCell: parseCell, averageOf: averageOf, readShot: readShot, buildTurns: buildTurns };
+  var api = { chooseChain: chooseChain, parseTotal: parseTotal, attackerRect: attackerRect, attackerLines: attackerLines, findColumns: findColumns, cellRect: cellRect, cellImage: cellImage, cellLines: cellLines, parseCell: parseCell, averageOf: averageOf, readShot: readShot, buildTurns: buildTurns };
   if (typeof module === 'object' && module.exports) module.exports = api;
   else root.LaplaceShot = api;
 })(typeof self !== 'undefined' ? self : this);
