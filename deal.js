@@ -103,14 +103,18 @@
    *   others: 还剩几张「其他牌」
    * 返回 { ways: 发法数, count: 计算过程里的项数 }
    */
-  function countWays(sizes, need, exact, from, T, others) {
+  function countWays(sizes, need, exact, from, T, others, memo) {
     var n = T - from;
     if (n <= 0) return { ways: 1, count: 1 };
     var states = Math.pow(HAND + 1, n);                  // 状态 = 各回合已发的指定牌张数 k_t（0 ~ 5），按 6 进制编号
     var ways = new Float64Array(states), count = new Float64Array(states);
     ways[0] = 1; count[0] = 1;
     for (var j = 0; j < sizes.length; j++) {
-      var opts = splits(sizes[j], need.map(function (v) { return v[j]; }), exact.map(function (v) { return v[j]; }), from, T);
+      var mk = j * (HAND + 1) + sizes[j], opts = memo && memo[mk];   // memo：同一组条件反复计算时，记住每种牌的分法
+      if (!opts) {
+        opts = splits(sizes[j], need.map(function (v) { return v[j]; }), exact.map(function (v) { return v[j]; }), from, T);
+        if (memo) memo[mk] = opts;
+      }
       var nw = new Float64Array(states), nc = new Float64Array(states);
       for (var s = 0; s < states; s++) {
         if (!ways[s]) continue;
@@ -353,6 +357,89 @@
 
 
   /**
+   * 按「第 1 回合看得到的手牌」分组（综合页的洗牌用：洗不洗只能看第 1 回合发到的牌，后面回合的牌还看不到）。
+   * list = 几组 compute() 的参数（同 computeAny()；只有一种条件时也传数组）。
+   * 第 1 回合每种牌发到几张（y）相同，看到的就是同一手牌（同种牌不区分；没给条件的从者的牌只看张数）。对每个 y：
+   *     第 1 回合发出 y 的发法数 w = Π C(n_种类, y_种类) × C(其他牌数, 5 − Σy)
+   *     后面几个回合满足条件集合 S 的发法数 = [y 满足 S 第 1 回合的要求] × countWays(剩下的牌, 从第 2 回合起)
+   *     再用容斥原理得到后面几个回合「恰好满足集合 m」的发法数 e_y[m]。
+   * 后面几个回合的发法总数和 y 无关，所以 e_y 完全相同的 y 看到牌之后的判断也完全相同，合成一组。
+   * 只有 1 个回合（或 2 人共享 2 个回合：第 1 回合的牌定了，第 2 回合就是剩下的 5 张）时，第 1 回合的牌决定一切，
+   * 每种「恰好满足的集合」各是一组。
+   * 返回 [{ exact: [这组里恰好满足集合 m 的整轮发法数] }]，各组相加 = exactCounts(computeAny(list).byMask, …)。
+   */
+  function firstTurnHands(list) {
+    var a0 = list[0], servants = a0.servants, T = a0.turns, N = HAND * servants, k = list.length, full = 1 << k;
+    // 各种条件集合 S 同时满足时的条件（null = 不可能）
+    var sets = [null];
+    for (var S = 1; S < full; S++) {
+      var low = S & -S, i0 = Math.round(Math.log2(low));
+      sets.push(S === low ? list[i0] : sets[S ^ low] && intersect(sets[S ^ low], list[i0]));
+    }
+    if (T === 1 || (servants === 2 && T === 2)) {
+      var byMask = [0];
+      for (S = 1; S < full; S++) byMask.push(sets[S] ? compute({ servants: servants, turns: T, owners: sets[S].owners, maxTerms: 0 }).favorable : 0);
+      var total = 1;
+      for (var t = 0; t < T; t++) total *= comb(N - HAND * t, HAND);
+      return exactCounts(byMask, k, total).map(function (c, m) {
+        var e = new Array(full).fill(0);
+        e[m] = c;
+        return { exact: e };
+      }).filter(function (h) { return h.exact.some(Boolean); });
+    }
+
+    // 参与计算的牌的种类：某种条件在某个回合要求了这种牌，或者这名从者某个回合「仅含」；其余的牌都算其他牌
+    var types = [];
+    for (var o = 0; o < servants; o++) {
+      var base = null, anyExact = false;
+      list.forEach(function (q) {
+        var own = q.owners[o];
+        if (!own) return;
+        base = base || own;
+        for (var t = 0; t < T; t++) if (own.exact && own.exact[t]) anyExact = true;
+      });
+      if (!base) continue;
+      var ct = cardTypes(base.cards);
+      ct.forEach(function (type, ti) {
+        var used = anyExact || list.some(function (q) { return needOf(q.owners[o], ct, T).some(function (row) { return row[ti] > 0; }); });
+        if (used) types.push({ owner: o, ti: ti, all: ct, size: type.size });
+      });
+    }
+    var sizes = types.map(function (x) { return x.size; });
+    var others = N - sum(sizes);
+    var cond = sets.map(function (q) {                  // 每个集合 S：need[t][j]、exact[t][j]（j = 上面的种类）
+      if (!q) return null;
+      var need = [], exact = [];
+      for (var t = 0; t < T; t++) {
+        need.push(types.map(function (x) { var own = q.owners[x.owner]; return own ? needOf(own, x.all, T)[t][x.ti] : 0; }));
+        exact.push(types.map(function (x) { var own = q.owners[x.owner]; return !!(own && own.exact && own.exact[t]); }));
+      }
+      return { need: need, exact: exact, memo: {} };
+    });
+    var rest = 1;
+    for (t = 1; t < T; t++) rest *= comb(N - HAND * t, HAND);
+
+    var groups = [], byKey = {};
+    candidates(sizes, sizes.map(function () { return 0; }), sizes.map(function () { return false; })).forEach(function (y) {
+      var dealt = sum(y), w = comb(others, HAND - dealt);
+      y.forEach(function (v, j) { w *= comb(sizes[j], v); });
+      if (!w) return;
+      var left = sizes.map(function (n, j) { return n - y[j]; }), f = [0];
+      for (var S = 1; S < full; S++) {
+        var c = cond[S], ok = !!c;
+        for (var j = 0; ok && j < y.length; j++) {
+          if (y[j] < c.need[0][j] || (c.exact[0][j] && y[j] !== c.need[0][j])) ok = false;
+        }
+        f.push(ok ? countWays(left, c.need, c.exact, 1, T, others - (HAND - dealt), c.memo).ways : 0);
+      }
+      var e = exactCounts(f, k, rest), key = e.join(',');
+      if (!byKey[key]) { byKey[key] = { exact: new Array(full).fill(0) }; groups.push(byKey[key]); }
+      e.forEach(function (x, m) { byKey[key].exact[m] += w * x; });
+    });
+    return groups;
+  }
+
+  /**
    * 旧的调用方式（只指定打手一名从者，整组统一包含 / 仅含），保留给测试和以前的代码：
    *   cards: 打手的 5 张牌；turns: 每个回合要求发出的牌的下标，例如 [[0, 1], [2]]；mode: 'include' / 'exact'
    */
@@ -373,7 +460,7 @@
   var api = {
     COLORS: COLORS, DECKS: DECKS, HAND: HAND,
     comb: comb, gcd: gcd, deckCards: deckCards, cardTypes: cardTypes, compute: compute, dealProbability: dealProbability,
-    intersect: intersect, computeAny: computeAny, exactCounts: exactCounts,
+    intersect: intersect, computeAny: computeAny, exactCounts: exactCounts, firstTurnHands: firstTurnHands,
   };
   if (typeof module === 'object' && module.exports) module.exports = api;
   else root.Deal = api;

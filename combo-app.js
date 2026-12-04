@@ -129,12 +129,26 @@
     return { name: g.name, rate: null, enemy: null, items: null };
   }
 
+  /** 按第 1 回合的手牌分组（洗牌时才用到，算一次记住） */
+  const handsCache = new Map();
+  function handsOf(list) {
+    const key = JSON.stringify(list);
+    if (!handsCache.has(key)) {
+      if (handsCache.size > 20) handsCache.clear();
+      handsCache.set(key, DealCore.firstTurnHands(list));
+    }
+    return handsCache.get(key);
+  }
+
   function dealInfo(id) {
     const g = Deal.store.get(id), r = Deal.evaluate(g.data), ok = r.status === 'ok';
     const info = {
       name: g.name, rate: ok ? r.probability : null, span: r.span, servants: r.servants, alts: g.data.alts.length,
     };
-    if (ok) info.exact = DealCore.exactCounts(r.byMask, r.alts, r.total);   // 按条件分配时用
+    if (ok) {
+      info.exact = DealCore.exactCounts(r.byMask, r.alts, r.total);   // 按条件分配时用
+      info.hands = () => handsOf(r.list);                            // 洗牌时用
+    }
     return info;
   }
 
@@ -228,14 +242,22 @@
     return out;
   }
 
+  /** 各回合不用全局额外 SL、不洗牌时的成功率（表头用；100% 的回合没有） */
+  function turnRates(r) {
+    const out = {};
+    r.factors.forEach((f) => {
+      (f.kind === 'shuffle' ? f.inner : [f]).forEach((x) => { if (x.kind === 'turn') out[x.turn] = x.rate; });
+    });
+    return out;
+  }
+
   /**
    * 分享图片里的回合表：{ cols: 小列数, heads: [{ text, sub, span }], subs: [{ text, cards }] | null,
    *   rows: [{ label, enemy, cells: [{ span, lines, kind, empty }] }] }
    */
   function gridModel(r) {
     const n = plan.turns, anySplit = r.splits.some(Boolean), width = [], heads = [], subs = anySplit ? [] : null;
-    const turnRate = {};
-    r.factors.forEach((f) => { if (f.kind === 'turn') turnRate[f.turn] = f.rate; });
+    const turnRate = turnRates(r);
     for (let t = 0; t < n; t++) {
       const sp = r.splits[t];
       width[t] = sp ? 2 + sp.cells.length : 1;
@@ -280,7 +302,7 @@
       let span = 0;
       for (let u = p.at; u < p.at + p.shown; u++) span += width[u];
       deal.cells.push({ span, kind: 'deal', lines: [p.name, (p.rate === null ? '有误' : short(p.rate)) + (p.span > 1 ? ' · ' + rangeText(p.at, p.end) + ' 共享' : '') +
-        (p.sl ? ' · 发牌 SL ' + p.sl : '')] });
+        (p.sl ? ' · 洗牌 ' + p.sl + ' 次' : '')] });
     }
     rows.push(deal);
     [['buff', '我方\nbuff', 'b', false], ['kill', '击破', 'k', false], ['ebuff', '敌方\nbuff', 'e', true], ['send', '送人', 's', true]].forEach(([slot, label, k, enemy]) => {
@@ -333,6 +355,7 @@
 
   function factorLabel(f, r) {
     if (f.kind === 'deal') return rangeText(f.turn, f.to) + ' 发牌';
+    if (f.kind === 'shuffle') return rangeText(f.turn, f.to) + ' 发牌 + 洗牌 ' + f.sl + ' 次';
     if (f.kind === 'mix') return rangeText(f.turn, f.to) + ' 按条件分配';
     const t = f.turn, parts = [];
     if (r.buffs[t]) parts.push('我方 buff');
@@ -366,6 +389,13 @@
     const multi = f.to > f.turn && f.regions.length > 2;
     return '<li class="mix-detail">' + rows.join('') + '<div>÷ 全部 ' + fmt(f.total) + ' 种</div>' +
       (multi ? '<div class="mix-note">占好几个回合时，相当于「看到后面的牌再决定按哪种打」，结果可能略偏高</div>' : '') + '</li>';
+  }
+
+  /** 能洗牌的一轮：不洗牌时的值 */
+  function shuffleDetail(f, r) {
+    if (f.rate === null) return '';
+    return '<li class="mix-detail"><div>不洗牌：' + (f.inner.length ? f.inner.map((x) => factorLabel(x, r) + ' ' + short(x.rate)).join(' × ') : '100%') +
+      ' = ' + short(f.single) + '</div><div>T' + (f.turn + 1) + ' 任何一步失败都可以洗牌重来</div></li>';
   }
 
   function renderResult(r) {
@@ -408,7 +438,7 @@
     if (r.factors.length) {
       html += '<ul class="combo-factors">' + r.factors.map((f) => '<li' + (f === r.weakest && r.factors.length > 1 ? ' class="weak"' : '') + '><span>' +
         factorLabel(f, r) + ' · ' + esc(f.name) + '</span><b>' + (f.rate === null ? '—' : short(f.rate)) + '</b></li>' +
-        (f.kind === 'mix' ? (useShorts(f, r), mixDetail(f)) : '')).join('') + '</ul>';
+        (f.kind === 'mix' ? (useShorts(f, r), mixDetail(f)) : f.kind === 'shuffle' ? shuffleDetail(f, r) : '')).join('') + '</ul>';
     }
     $('comboNote').innerHTML = html;
   }
@@ -524,10 +554,9 @@
   function factorSteps(f, r) {
     const label = factorLabel(f, r);
     if (f.rate === null) return '<li>' + label + quote(f.name) + '：还不能计算</li>';
-    if (f.kind === 'deal') {
-      return '<li>' + label + quote(f.name) + '：发牌概率 ' + (f.sl ? P(f.single) + '，发牌阶段 SL ' + f.sl + ' 次（重新发牌）→ 1 − (1 − ' + P(f.single) + ')^' + (f.sl + 1) + ' = ' + P(f.rate) : P(f.rate)) + '</li>';
-    }
+    if (f.kind === 'deal') return '<li>' + label + quote(f.name) + '：发牌概率 ' + P(f.rate) + '</li>';
     if (f.kind === 'turn') return '<li>' + label + '：' + turnText(f.detail) + '</li>';
+    if (f.kind === 'shuffle') return shuffleSteps(f, r, label);
     // 按条件分配：按「恰好满足哪几种条件」分成几种情况，各情况的成功率按发牌组合数加权
     useShorts(f, r);
     const rows = f.regions.filter((x) => x.count).map((x) => {
@@ -535,13 +564,27 @@
       return '<li>' + what + '：' + fmt(x.count) + ' 种，成功率 ' + P(x.value) + regionTurns(x) + '</li>';
     }).join('');
     const sum = f.regions.filter((x) => x.count).map((x) => fmt(x.count) + ' × ' + P(x.value)).join(' + ');
-    let redeal = '';
-    if (f.sl) {
-      redeal = '<div class="sum">发牌阶段 SL ' + f.sl + ' 次：看到牌之后，某种发牌接着打的成功率比重新发牌低时就重新发。' +
-        f.steps.slice(1).map((v, i) => 'SL ' + (i + 1) + ' 次 = Σ 组合数 × max(这种发牌的成功率, ' + P(f.steps[i]) + ') ÷ ' + fmt(f.total) + ' = ' + P(v)).join('；') + '</div>';
-    }
     return '<li>' + label + quote(f.name) + '（发牌组共 ' + fmt(f.total) + ' 种发牌）<ol>' + rows + '</ol>' +
-      '<div class="sum">(' + sum + ') ÷ ' + fmt(f.total) + ' = ' + P(f.single) + '</div>' + redeal + '</li>';
+      '<div class="sum">(' + sum + ') ÷ ' + fmt(f.total) + ' = ' + P(f.rate) + '</div></li>';
+  }
+
+  /** 能洗牌的一轮：先算不洗牌时的各项，再一次一次加上洗牌 */
+  function shuffleSteps(f, r, label) {
+    const T1 = 'T' + (f.turn + 1);
+    let h = '<li>' + label + quote(f.name) + '：洗牌只在 ' + T1 + ' 能用。看到手牌后可以洗；' + T1 +
+      ' 的我方 buff、击破、敌方 buff、送人、反击失败时也可以洗（这一轮从发牌重来；我方 buff 的结果保留，换出牌次数和击破阶段的额外 SL 重新算满，其他阶段的额外 SL 剩多少接着用）。' +
+      '洗出不满足条件的牌，还有次数就接着洗。' +
+      (f.to > f.turn ? '洗不洗只看 ' + T1 + ' 的手牌（' + T1 + ' 看到的牌分成 ' + f.hands + ' 种情况，后面回合的牌还看不到）；T' + (f.turn + 2) + ' 起失败了就不能洗了。' : '');
+    if (f.rate === null) return h + '</li>';
+    h += '<ol>' + f.inner.map((x) => factorSteps(x, r)).join('') + '</ol>' +
+      '<div class="sum">不洗牌：' + (f.inner.length > 1 ? f.inner.map((x) => P(x.rate)).join(' × ') + ' = ' : '') + P(f.single) + '</div>';
+    if (f.simple) {
+      h += '<div class="sum">每次洗牌都是从头再来一次，互不影响：洗牌 ' + f.sl + ' 次 = 1 − (1 − ' + P(f.single) + ')^' + (f.sl + 1) + ' = ' + P(f.rate) + '</div>';
+    } else {
+      h += '<div class="sum">' + f.steps.slice(1).map((v, i) => '还能洗 ' + (i + 1) + ' 次 = Σ 各种手牌的比例 × max(这手牌接着打（失败时洗牌）, 直接洗牌) = ' + P(v) +
+        '，其中洗牌后的值 = 还能洗 ' + i + ' 次 = ' + P(f.steps[i])).join('；') + (f.buffs ? '（已经放过我方 buff 时，按 buff 的结果另算）' : '') + '</div>';
+    }
+    return h + '</li>';
   }
 
   function renderSteps(r) {
@@ -554,7 +597,7 @@
       '<p class="sum">' + (r.global ? '不用全局额外 SL：' : '综合 = ') + (r.factors.length > 1 ? r.factors.map((f) => P(f.rate)).join(' × ') + ' = ' : '') + P(r.base) + '</p>';
     if (r.global) {
       const head = Array.from({ length: r.global + 1 }, (_, g) => '<th>还剩 ' + g + ' 次</th>').join('');
-      const rows = r.globalTable.map((x) => '<tr><td>' + rangeText(x.from, x.to) + (x.deal ? '（含发牌）' : x.mixed ? '（按条件分配）' : '') + ' 往后</td>' +
+      const rows = r.globalTable.map((x) => '<tr><td>' + rangeText(x.from, x.to) + (x.deal ? '（含发牌）' : x.mixed ? '（按条件分配）' : x.shuffle ? '（含发牌、洗牌）' : '') + ' 往后</td>' +
         x.W.map((v) => '<td>' + P(v) + '</td>').join('') + '</tr>').join('');
       h += '<p class="sum">全局额外 SL ' + r.global + ' 次：前面的回合用掉了，后面就少了，所以不能拆开相乘。' +
         '从最后一个回合往前算「从这里往后、还剩 g 次全局额外 SL 时」的成功率（每个回合里按上面的方法，成功后接下一行同样剩余次数的值）：</p>' +
@@ -685,8 +728,7 @@
       [['deal', '发牌', 'my'], ['buff', '我方<br>buff', 'my'], ['kill', '击破', 'my'], ['ebuff', '敌方<br>buff', 'enemy'], ['send', '送人', 'enemy']]
         .concat(anyCounter ? [['counter', '反击', 'enemy']] : []).map(([k, text, cls]) => '<div class="tl-lab ' + cls + '"' + at(k, 1) + '>' + text + '</div>').join('');
 
-    const turnRate = {};
-    r.factors.forEach((f) => { if (f.kind === 'turn') turnRate[f.turn] = f.rate; });
+    const turnRate = turnRates(r);
 
     for (let t = 0; t < n; t++) {
       const sp = r.splits[t], s0 = start[t], w = width[t];
@@ -775,7 +817,7 @@
   function xslChip(t, k) {
     const n = plan.extra[t] ? plan.extra[t][k] : 0, on = extraSel && extraSel.t === t && extraSel.k === k;
     return '<button type="button" class="tl-xsl' + (n ? ' set' : '') + (on ? ' on' : '') + '" data-xsl="' + t + ':' + k + '" aria-label="T' + (t + 1) + ' ' + STAGE_NAME[k] + '阶段的额外 SL">' +
-      (n ? '额外 SL ' + n + ' 次' : '＋额外 SL') + '</button>';
+      (n ? (k === 'd' ? '洗牌 ' : '额外 SL ') + n + ' 次' : '＋额外 SL') + '</button>';
   }
 
   function stepper(attr, n, max, label) {
@@ -786,9 +828,10 @@
   }
 
   const STAGE_TIP = {
-    d: '看到发到的牌之后可以重新发牌（这一轮洗牌从头再来），没发到想要的牌、或者发到了但打法不好时都可以重发。发牌只能用这里的次数，全局额外 SL 不能用来重新发牌。',
+    d: '看到手牌后可以洗牌；这一回合的我方 buff、击破、敌方 buff、送人、反击失败时，也可以 SL 后洗牌重来（这一轮从发牌重来；我方 buff 的结果保留，换出牌次数和击破阶段的额外 SL 重新算满，其他阶段的额外 SL 剩多少接着用）。' +
+      '洗出不满足条件的牌，还有次数就接着洗。没用完的次数不能留到后面的回合；全局额外 SL 不能用来洗牌。',
     b: '我方 buff 没成功时可以多重抽几次（先用 buff 自己的 SL 次数，再用这里的）。',
-    k: '击破失败时可以多换几次出牌（先用伤害组的 SL 次数，再用这里的）。',
+    k: '这一回合多几次换出牌：击破、敌方 buff、送人、反击失败时都能用（从击破重来，我方 buff 的结果保留）；几种出牌共用；洗牌后重新算满。',
     e: '敌方 buff 没成功时只重抽敌方 buff，击破的结果保留。',
     s: '送人失败时只重抽送人，击破、敌方 buff 的结果保留。',
   };
@@ -799,8 +842,9 @@
     else {
       const t = extraSel.t, k = extraSel.k, ex = plan.extra[t] || C.extraOf(null);
       box.hidden = false;
-      box.innerHTML = '<div class="extra-head"><b>T' + (t + 1) + ' · ' + STAGE_NAME[k] + '阶段的额外 SL</b><button type="button" class="tl-merge" data-extra-close="1">完成</button></div>' +
-        '<div class="extra-tip">只能在这一回合的' + STAGE_NAME[k] + '阶段用。' + STAGE_TIP[k] + '</div>' +
+      box.innerHTML = '<div class="extra-head"><b>T' + (t + 1) + ' · ' + (k === 'd' ? '洗牌（发牌阶段的额外 SL）' : STAGE_NAME[k] + '阶段的额外 SL') +
+        '</b><button type="button" class="tl-merge" data-extra-close="1">完成</button></div>' +
+        '<div class="extra-tip">' + (k === 'd' ? '只能在这一回合用。' : '只能在这一回合的' + STAGE_NAME[k] + '阶段用。') + STAGE_TIP[k] + '</div>' +
         '<div class="extra-rows">' + stepper('data-xstep="' + k + '"', ex[k], C.MAX_EXTRA, '次数') + '</div>';
     }
     $('globalSl').innerHTML = stepper('data-gstep="1"', plan.global, C.MAX_GLOBAL, '全局额外 SL');

@@ -136,11 +136,12 @@
     const ones = d.alts.map((a, k) => evaluateOne(view(d, k)));
     const bad = ones.findIndex((e) => e.status !== 'ok');
     if (bad >= 0) return { status: 'error', message: (ones.length > 1 ? '条件 ' + (bad + 1) + '：' : '') + ones[bad].message, span: T, servants: d.servants };
-    // alts / byMask / total：综合页「按条件分配伤害」用（deal.js 的 exactCounts）
-    if (ones.length === 1) return Object.assign({}, ones[0], { alts: 1, byMask: [0, ones[0].r.favorable], total: ones[0].r.total });
-    const union = D.computeAny(ones.map((e) => e.opts), MAX_TERMS);
+    // alts / byMask / total：综合页「按条件分配伤害」用（deal.js 的 exactCounts）；list：综合页洗牌时按第 1 回合的手牌分组用
+    const list = ones.map((e) => e.opts);
+    if (ones.length === 1) return Object.assign({}, ones[0], { alts: 1, byMask: [0, ones[0].r.favorable], total: ones[0].r.total, list });
+    const union = D.computeAny(list, MAX_TERMS);
     return { status: 'ok', r: ones[d.alt].r, union, probability: union.probability, span: T, servants: d.servants,
-      alts: ones.length, byMask: union.byMask, total: union.total };
+      alts: ones.length, byMask: union.byMask, total: union.total, list };
   }
 
   // ---------- 文字 ----------

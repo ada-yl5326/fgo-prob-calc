@@ -197,7 +197,7 @@
 <p>同时满足好几种条件的手牌，会把不同的打法各试一遍（任意一种成功即可）。</p>
 <h3 id="combo-3">额外 SL 和全局额外 SL</h3>
 <figure><span class="shot"><img src="guide/img/combo-sl.webp" width="348" height="740" loading="lazy" alt="T3 击破阶段加 1 次额外 SL，再加 1 次全局额外 SL"></span><figcaption>T3 击破阶段加 1 次额外 SL，再加 1 次全局额外 SL</figcaption></figure>
-<ul><li>每个格子下面的「<b>＋额外 SL</b>」：给这一回合的这个阶段多几次 SL，只能用在这里。发牌组下面也有，用来在看到牌之后重新发牌。</li><li>「<b>全局额外 SL</b>」：整个方案共用，每条世界线从头到尾一共只能用这么多次，用在哪一步都可以（程序会选最好的用法）。</li></ul>
+<ul><li>每个格子下面的「<b>＋额外 SL</b>」：给这一回合的这个阶段多几次 SL，只能用在这里。击破格的例外：相当于这一回合多几次换出牌，击破、敌方 buff、送人、反击失败时都能用（从击破重来）。</li><li>发牌组下面的「＋额外 SL」是<b>洗牌</b>次数：看到手牌后、或者这一回合任何一步失败后，都可以洗牌重来（我方 buff 的结果保留，换出牌次数和击破阶段的额外 SL 重新算满）。只在这一轮发牌的第 1 个回合能用。</li><li>「<b>全局额外 SL</b>」：整个方案共用，每条世界线从头到尾一共只能用这么多次，用在哪一步都可以（程序会选最好的用法）。</li></ul>
 <figure><span class="shot"><img src="guide/img/combo-sl-result.webp" width="370" height="337" loading="lazy" alt="有全局额外 SL 时，结果会分别列出不用和用了的成功率"></span><figcaption>有全局额外 SL 时，结果会分别列出不用和用了的成功率</figcaption></figure>
 <h3 id="combo-4">计算过程</h3>
 <figure><span class="shot"><img src="guide/img/combo-steps.webp" width="370" height="799" loading="lazy" alt="展开「计算过程」查看每一步怎么算"></span><figcaption>展开「计算过程」查看每一步怎么算</figcaption></figure>
@@ -223,7 +223,7 @@
 <p><b>数据会不会丢？</b> 输入自动保存在这台设备的浏览器里。清除浏览器数据、在 iPhone 上删掉桌面图标都会清空，请定期在工作目录里导出文件备份。</p>
 <p><b>断网能用吗？</b> 能。打开过一次（或添加到主屏幕）之后，断网也能用，计算全部在本机完成。</p>
 <p><b>还有问题或建议？</b> 欢迎到 <a href="https://github.com/ada-yl5326/fgo-prob-calc" target="_blank" rel="noopener">GitHub 仓库</a> 或 <a href="https://space.bilibili.com/28108391" target="_blank" rel="noopener">作者 B 站主页</a> 反馈。</p>
-<footer>v1.6 · 计算全部在本机完成，不上传任何数据</footer>
+<footer>v1.7 · 计算全部在本机完成，不上传任何数据</footer>
 </main>
 </body>
 </html>
