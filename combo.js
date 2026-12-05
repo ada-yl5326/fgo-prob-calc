@@ -1,7 +1,7 @@
 /*
  * 综合击破概率的计算核心（不依赖浏览器，tests/test_web_combo.py 用 Node 对照验证）。规则见《世界线规则.md》。
  *
- * 方案：若干个回合。每个回合按结算顺序分 6 步：发牌 → 我方 buff → 击破 → 敌方 buff → 送人 → 反击（反击平时不用，手动加上才有）。
+ * 方案：若干个回合。每个回合按结算顺序分 7 步：发牌 → 暴击（分星）→ 我方 buff → 击破 → 敌方 buff → 送人 → 反击（反击平时不用，手动加上才有）。
  * 发牌组按它的共享范围占连续的 1 ~ 3 个回合，放在第 k 回合表示第 k 回合重新洗牌、这几个回合共享一轮发牌。
  *
  * 世界线：一条世界线 = 从头到尾的一次完整经过（包括在哪里失败、在哪里 SL）。世界线互不重叠，
@@ -29,6 +29,11 @@
  *              洗出不满足的牌还有次数就接着洗。
  *              洗不洗只看第 1 回合的手牌（deal.js 的 firstTurnHands），见 shuffleRound()：
  *                  S_x = Σ 各种手牌的比例 × max(这手牌接着打（失败时洗牌 = S_{x−1}）, 直接洗牌 S_{x−1})
+ *   暴击（v1.8）：暴击组（crit.js）放在发牌之后。分星跟着手牌走：一手牌发下来就分好星，换出牌、各种 SL 都不变，只有洗牌才重新发牌、分星；
+ *              暴击按每条世界线判定：一种出牌的单次击破率 × 这种出牌要的牌都暴击的概率（换出牌时一起重新判定）。
+ *              有暴击的一轮把发牌按「各回合每种牌各几张」逐一列出（和发牌组的条件一起），每种再按分星的结果逐一计算，按可能性加权，见 critContext()。
+ *              这一回合没有发牌组时，按新洗的牌库发 5 张算（近似：实际上同一轮洗牌里前面的回合已经发掉了一些牌）。
+ *              洗不洗牌只看手牌，不看分星（分星再差也要先试，失败了才洗）。
  *   一手牌同时满足几种条件（按条件分配）时：同一个伤害组 = 同一种出牌，只试一次；不同伤害组 = 不同出牌，各自一组世界线。
  *              技能只能放一次，所以用不同 buff 组的打法只能选一种（选最好的），用同一组 buff 的打法共用一次 buff 判定。
  *
@@ -44,12 +49,18 @@
 (function (root) {
   'use strict';
 
+  var node = typeof module === 'object' && module.exports;
+  var Deal = node ? require('./deal.js') : root.Deal;
+  var Crit = node ? require('./crit.js') : root.Crit;
+
   var MAX_TURNS = 20;
   var MAX_EXTRA = 9;                                     // 每个阶段的额外 SL 最多几次
   var MAX_GLOBAL = 9;                                    // 全局额外 SL 最多几次
   var WORK_LIMIT = 6e7;                                  // 世界线计算的工作量上限（动态规划的格子数）
   var TOO_BIG = '额外 SL 和 SL 次数太多，计算量太大：请减少一些额外 SL 或伤害组的 SL 次数';
   var STAGES = ['d', 'b', 'k', 'e', 's'];                // 额外 SL 的阶段：发牌、我方 buff、击破、敌方 buff、送人
+  var ENUM_LIMIT = 2e6;                                  // 有暴击的一轮最多逐一列出多少种发牌
+  var TOO_MANY = '暴击和发牌组一起算的发牌情况太多：请减少发牌组共享的回合数，或者少开几个纹章';
 
   /** SL n 次后 = 1 − (1 − p)^(n+1)（与 killprob.js 的 withSL 相同） */
   function withSL(p, sl) {
@@ -73,7 +84,8 @@
 
   /**
    * 一种出牌（从击破到反击）的参数：k 单次击破率，c 换出牌次数，qs 敌方 buff 的单次成功率，
-   * s 送人成功率（不含 SL），sf 敌方 buff 失败时的送人成功率（null = 失败），r 反击的单次击破率（ct = 有没有反击）
+   * s 送人成功率（不含 SL），sf 敌方 buff 失败时的送人成功率（null = 失败），r 反击的单次击破率（ct = 有没有反击），
+   * crit 这种出牌的暴击组（null = 没有；critIx 由 specOf 编号，按分星的结果把 k 乘上暴击成功率，见 withCrit）
    */
   function lineOf(play, kill) {
     var k = 1, c = 0;
@@ -84,7 +96,7 @@
     } else if (play.send) c = play.send.sl || 0;
     else if (play.counter) c = play.counter.single === undefined || play.counter.single === null ? 0 : play.counter.sl || 0;
     return {
-      k: k, c: c, kill: kill, play: play, r: play.counter ? singleOf(play.counter) : 1, ct: !!play.counter,
+      k: k, c: c, kill: kill, play: play, r: play.counter ? singleOf(play.counter) : 1, ct: !!play.counter, crit: play.crit || null, critIx: -1,
       qs: play.ebuff && play.ebuff.items ? play.ebuff.items.map(function (x) { return x.single; }) : [],
       s: play.send ? play.send.rate : 1,
       sf: play.ebuff && play.sfail ? play.sfail.rate : null,
@@ -219,6 +231,14 @@
       for (var g = 0; g < Gd; g++) if (v[g] > out[g]) out[g] = v[g];
     });
     return out;
+  }
+
+  /** 分好星后的一个回合：每种出牌的单次击破率乘上它要的牌都暴击的概率 c[critIx]（暴击和击破一起判定，换出牌时一起重抽） */
+  function withCrit(spec, c) {
+    var mul = function (L) { return L.critIx >= 0 ? Object.assign({}, L, { k: L.k * c[L.critIx] }) : L; };
+    return { turn: spec.turn, which: spec.which, extra: spec.extra, crits: spec.crits, clusters: spec.clusters.map(function (cl) {
+      return { buff: cl.buff, buffItems: cl.buffItems, lines: cl.lines.map(mul), failLines: cl.failLines.map(mul) };
+    }) };
   }
 
   /**
@@ -361,31 +381,33 @@
    *          send: [送人组 id] × turns, buff: [我方 buff 组 id] × turns, ebuff: [敌方 buff 组 id] × turns,
    *          kfail: [我方 buff 失败时的伤害组 id] × turns, sfail: [敌方 buff 失败时的送人组 id] × turns,
    *          counter: [反击的伤害组 id | ''（加了反击、还没放组）| null（没加反击）] × turns,
-   *          extra: [{ b, k, e, s }（各阶段的额外 SL）| null] × turns, global: 全局额外 SL,
+   *          extra: [{ b, k, e, s }（各阶段的额外 SL）| null] × turns, global: 全局额外 SL, crit: [暴击组 id] × turns,
    *          split: [null | { alts: [伤害组 id | null] × 条件数, other: 伤害组 id | null,
-   *                           sends / buffs / ebuffs / kfails / sfails / counters: [组 id | null] × 条件数,
-   *                           sendOther / buffOther / ebuffOther / kfailOther / sfailOther / counterOther: 组 id | null }] × turns }
-   *          分条件时，送人、我方 buff、敌方 buff、失败时的送人、反击空着 = 跟随回合；伤害组、失败时的伤害组不跟随。
+   *                           sends / buffs / ebuffs / kfails / sfails / counters / crits: [组 id | null] × 条件数,
+   *                           sendOther / buffOther / ebuffOther / kfailOther / sfailOther / counterOther / critOther: 组 id | null }] × turns }
+   *          分条件时，送人、我方 buff、敌方 buff、失败时的送人、反击、暴击空着 = 跟随回合；伤害组、失败时的伤害组不跟随。
    * kill(id) → { name, rate: SL 后的击破率 | null（没输入完整）, single: 不含 SL 的击破率, sl: SL 次数 }（single、sl 可省略）
    * send(id) → { name, rate: 不含 SL 的送人成功率 | null, sl: SL 次数, pending: 还在计算 }
    * buff(id) → { name, rate: 我方阶段的成功率 | null（没输入完整）, items: [{ single, sl }] }
    * deal(id) → { name, rate: 发牌概率 | null（条件有误）, span: 占几个回合, servants: 场上人数,
-   *              alts: 条件数, exact: 恰好满足各条件集合的组合数（deal.js 的 exactCounts） }
+   *              alts: 条件数, exact: 恰好满足各条件集合的组合数（deal.js 的 exactCounts）, list: 各条件的 deal.js compute() 参数（有暴击时用） }
+   * crit(id) → { name, rate: 暴击页的结果 | null（没输入完整）, spec: 暴击页的输入（crit-app.js 的 build）| null }
    * 返回 {
    *   turns, value: 综合击破率 | null, problems: [说明], notes: [不影响计算的提示], global: 全局额外 SL,
    *   base: 不用全局额外 SL 时的综合击破率（global = 0 时就是 value）,
    *   placements: [{ at, end, id, name, rate, span, servants, shown: 实际显示占几格, reshuffle: 'first' | 'natural' | 'forced', conflict: null | 文字 }],
    *   cover: 每回合被哪个发牌组占用（placements 的序号，-1 = 没有）,
-   *   kills / sends / buffs / ebuffs / kfails / sfails / counters: 每回合的组 { id, name, rate, … } | null, extras: 每回合 { b, k, e, s },
+   *   kills / sends / buffs / ebuffs / kfails / sfails / counters / crits: 每回合的组 { id, name, rate, … } | null, extras: 每回合 { b, k, e, s },
    *   splits: 每回合实际生效的分条件（各格的组，同上）| null（不在发牌组里的回合不生效）,
    *   blocks: 公式按洗牌分组 [{ from, to, placement: 序号 | -1, factors }],
    *   factors: 全部不是 100% 的因子（按回合顺序，不含全局额外 SL）：
    *     { kind: 'turn', turn, name, rate, detail } 一个回合（detail 见 turnDetail）/ { kind: 'deal', turn, to, name, rate } 发牌 /
    *     { kind: 'mix', turn, to, name, rate, total, regions: [{ set, count, value, turns: [{ turn, split, rate, detail }] } | { other: true, … }] } 分了条件的一轮,
+   *     { kind: 'crit', turn, to, name, rate, crits: 暴击组名称, deal: 发牌概率 | null, classes: 分成几种发牌情况, mixed } 有暴击的一轮（含发牌）,
    *   weakest: 最小的因子
    * }
    */
-  function evaluate(plan, kill, deal, send, buff) {
+  function evaluate(plan, kill, deal, send, buff, crit) {
     var n = plan.turns, problems = [], notes = [];
     var G = clampInt(plan.global, MAX_GLOBAL);
     var field = function (name, t) { var a = plan[name]; return Array.isArray(a) && typeof a[t] === 'string' ? a[t] : null; };
@@ -408,10 +430,17 @@
       if (x.rate === null) problems.push(where + '的 buff 组「' + x.name + '」还没输入完整');
       return { id: id, name: x.name, rate: x.rate, enemy: x.enemy, items: x.items || null };
     };
+    var critInfo = function (id, where) {
+      if (!id || !crit) return null;
+      var x = crit(id);
+      if (x.rate === null) problems.push(where + '的暴击组「' + x.name + '」还没输入完整');
+      return { id: id, name: x.name, rate: x.rate, spec: x.rate === null ? null : x.spec };
+    };
 
     var T = function (t) { return 'T' + (t + 1) + ' '; };
-    var kills = [], sends = [], buffs = [], ebuffs = [], kfails = [], sfails = [], extras = [], counters = [];
+    var kills = [], sends = [], buffs = [], ebuffs = [], kfails = [], sfails = [], extras = [], counters = [], crits = [];
     for (var t = 0; t < n; t++) {
+      crits.push(critInfo(field('crit', t), T(t)));
       kills.push(killInfo(field('kill', t), 'T' + (t + 1) + ' '));
       counters.push(killInfo(field('counter', t), T(t) + '反击'));
       sends.push(sendInfo(field('send', t), T(t)));
@@ -423,7 +452,7 @@
     var placements = plan.deal.map(function (p) {
       var d = deal(p.id);
       return { at: p.at, id: p.id, name: d.name, rate: d.rate, span: d.span, servants: d.servants, end: p.at + d.span - 1, conflict: null,
-        alts: d.alts || 1, exact: d.exact || null, hands: d.hands || null, sl: p.at < n ? extras[p.at].d : 0 };
+        alts: d.alts || 1, exact: d.exact || null, hands: d.hands || null, list: d.list || null, sl: p.at < n ? extras[p.at].d : 0 };
     }).sort(function (a, b) { return a.at - b.at; });
 
     var cycleStart = 0, cycleLen = placements.length ? placements[0].servants : 3;
@@ -465,6 +494,7 @@
           ebuff: buffInfo(get('ebuffs', 'ebuffOther'), where + '敌方 buff '),
           send: sendInfo(get('sends', 'sendOther'), where),
           counter: killInfo(get('counters', 'counterOther'), where + '反击'),
+          crit: critInfo(get('crits', 'critOther'), where),
         };
         c.kfail = c.buff || buffs[t] ? killInfo(get('kfails', 'kfailOther'), where + ' buff 失败时') : null;
         c.sfail = c.ebuff || ebuffs[t] ? sendInfo(get('sfails', 'sfailOther'), where + ' buff 失败时') : null;
@@ -484,8 +514,8 @@
     function playOf(t, cell) {
       var pl = cell
         ? { buff: cell.buff || buffs[t], kill: cell.kill, ebuff: cell.ebuff || ebuffs[t], send: cell.send || sends[t], kfail: cell.kfail,
-            sfail: cell.sfail || sfails[t], counter: cell.counter || counters[t] }
-        : { buff: buffs[t], kill: kills[t], ebuff: ebuffs[t], send: sends[t], kfail: kfails[t], sfail: sfails[t], counter: counters[t] };
+            sfail: cell.sfail || sfails[t], counter: cell.counter || counters[t], crit: cell.crit || crits[t] }
+        : { buff: buffs[t], kill: kills[t], ebuff: ebuffs[t], send: sends[t], kfail: kfails[t], sfail: sfails[t], counter: counters[t], crit: crits[t] };
       if (!pl.buff) pl.kfail = null;
       if (!pl.ebuff) pl.sfail = null;
       return pl;
@@ -502,7 +532,7 @@
         if (splits[t].other.kill) plays.push({ play: playOf(t, splits[t].other), alts: ['other'] });
       } else which.forEach(function (a) { plays.push({ play: playOf(t, splits[t].cells[a]), alts: [a] }); });
       var clusters = [], byBuff = {};
-      var sig = function (pl) { return [pl.kfail, pl.ebuff, pl.send, pl.sfail, pl.counter].map(function (x) { return x ? x.id : ''; }).join('|'); };
+      var sig = function (pl) { return [pl.kfail, pl.ebuff, pl.send, pl.sfail, pl.counter, pl.crit].map(function (x) { return x ? x.id : ''; }).join('|'); };
       plays.forEach(function (x) {
         var pl = x.play, bk = pl.buff ? pl.buff.id : '';
         var cl = byBuff[bk];
@@ -532,7 +562,16 @@
           cl.failLines.push(F);
         }
       });
-      return { turn: t, which: which, clusters: clusters, extra: extras[t] };
+      // 用到的暴击组编号（一种出牌按它自己的暴击组乘上暴击成功率）
+      var critList = [], critIx = {};
+      clusters.forEach(function (cl) {
+        cl.lines.concat(cl.failLines).forEach(function (L) {
+          if (!L.crit) return;
+          if (critIx[L.crit.id] === undefined) { critIx[L.crit.id] = critList.length; critList.push(L.crit); }
+          L.critIx = critIx[L.crit.id];
+        });
+      });
+      return { turn: t, which: which, clusters: clusters, extra: extras[t], crits: critList };
     }
 
     /** 这个回合用到的组有没有还不能计算的 */
@@ -541,7 +580,7 @@
         if (cl.buff && cl.buff.rate === null) return true;
         return cl.lines.concat(cl.failLines).some(function (L) {
           var pl = L.play;
-          return (L.kill && L.kill.rate === null) || [pl.ebuff, pl.send, pl.sfail, pl.counter].some(function (x) { return x && x.rate === null; });
+          return (L.kill && L.kill.rate === null) || [pl.ebuff, pl.send, pl.sfail, pl.counter, pl.crit].some(function (x) { return x && x.rate === null; });
         });
       });
     }
@@ -567,6 +606,297 @@
       return d;
     }
 
+    // ---------- 暴击 ----------
+
+    /** 满足的条件集合 m（二进制）→ specOf 用的 which：0 = 'other' */
+    function whichSet(m) {
+      if (!m) return 'other';
+      var set = [];
+      for (var k = 0; (1 << k) <= m; k++) if ((m >> k) & 1) set.push(k);
+      return set;
+    }
+
+    /** 一个回合用到的暴击组（回合的格子 + 各条件格；条件格空着的跟随回合） */
+    function critsAt(u) {
+      var out = [], seen = {};
+      var add = function (x) { if (x && !seen[x.id]) { seen[x.id] = 1; out.push(x); } };
+      add(crits[u]);
+      if (splits[u]) {
+        splits[u].cells.forEach(function (c) { add(c.crit); });
+        add(splits[u].other.crit);
+      }
+      return out;
+    }
+
+    var COMB = [];
+    for (var cn = 0; cn <= 15; cn++) { COMB.push([]); for (var ck = 0; ck <= cn; ck++) COMB[cn].push(Deal.comb(cn, ck)); }
+    var sameCards = function (a, b) { return JSON.stringify(a || null) === JSON.stringify(b || null); };
+    var critName = function (ci) { return '暴击组「' + ci.name + '」'; };
+
+    /**
+     * 有暴击的一轮（发牌组 p 占的第 from ~ to 回合；p = null 时只有这一回合，按新洗的牌库发 5 张）：
+     * 把这一轮的发牌按「看得出区别的情况」逐一列出：牌按种类分（同一从者同色的牌一类，开了纹章的单独一类；
+     * 和发牌条件、要打出的牌都无关、权重又相同的牌合成一类），各回合每种牌各发几张。
+     *   一种发法的组合数 = Π_回合 Π_种类 C(还剩几张, 发几张)，全部 = Π_回合 C(牌库还剩几张, 5)
+     * 按（满足的条件集合 m、有暴击的回合的手牌、要洗牌时第 1 回合的手牌）合并成几类。
+     * 返回 { classes: [{ w: 组合数, m, rows: 各回合每种牌各几张, key0: 第 1 回合的手牌 }], total, … } 或 null（problems 里写明原因）
+     */
+    function critContext(p, from, to, mixed, shuffle) {
+      var S, decks, list = null;
+      if (p) {
+        if (p.rate === null || p.conflict || !p.list) return null;
+        list = p.list;
+        S = p.servants;
+        decks = list[0].owners.map(function (o) { return o ? o.cards : null; });
+      } else {
+        S = crits[from].spec.servants;
+        decks = crits[from].spec.owners.map(function (o) { return o ? o.cards : null; });
+        noteOnce('T' + (from + 1) + ' 没有发牌组：暴击按新洗的牌库发 5 张算（同一轮洗牌里前面的回合发掉的牌没有考虑，是近似）');
+      }
+      while (decks.length < S) decks.push(null);
+      var turnCrits = [], all = [];
+      for (var u = from; u <= to; u++) {
+        turnCrits.push(critsAt(u));
+        critsAt(u).forEach(function (ci) { if (all.indexOf(ci) < 0) all.push(ci); });
+      }
+      if (all.some(function (ci) { return !ci.spec; })) return null;
+      for (var i = 0; i < all.length; i++) {
+        var sp = all[i].spec, ok = sp.servants === S;
+        for (var o = 0; ok && o < S; o++) if (!sameCards(sp.owners[o] && sp.owners[o].cards, decks[o])) ok = false;
+        if (!ok) {
+          problems.push(rangeName(from, to) + critName(all[i]) + '的场上人数、配卡和纹章要和发牌组「' + p.name + '」一样（暴击页可以「从发牌组复制」）');
+          return null;
+        }
+      }
+      // 牌的种类（细分）：有配卡的从者按颜色（纹章单独），没有配卡的 5 张一类
+      var fine = [];
+      for (o = 0; o < S; o++) {
+        if (decks[o]) Deal.cardTypes(decks[o]).forEach(function (t) { fine.push({ owner: o, color: t.color, members: t.members, size: t.size }); });
+        else fine.push({ owner: o, color: 'X', members: [0, 1, 2, 3, 4], size: 5 });
+      }
+      var weightOf = function (ci, ty) {
+        var so = ci.spec.owners[ty.owner] || {}, buff = (so.gather || 0) + (ty.color === 'X' ? 0 : (so.colors && so.colors[ty.color]) || 0);
+        return Math.max(0, (so.weight || 0) * (1 + buff / 100));
+      };
+      var picked = function (ci, ty) {
+        var so = ci.spec.owners[ty.owner];
+        return !!(so && so.cards && ty.members.some(function (k) { return so.picks[k]; }));
+      };
+      var dealNeed = function (q, ty) {                  // 这个条件在各回合要这种牌几张；exact = 这名从者这回合「仅含」
+        var own = q.owners[ty.owner], need = [], exact = [];
+        for (var t = 0; t < q.turns; t++) {
+          need.push(own ? ty.members.filter(function (k) { return own.picks[k] === t + 1; }).length : 0);
+          exact.push(!!(own && own.exact && own.exact[t]));
+        }
+        return { need: need, exact: exact };
+      };
+      // 合并：和条件、要打出的牌都无关、各暴击组里权重都相同的牌合成一类
+      var types = [], byW = {};
+      fine.forEach(function (ty) {
+        ty.w = all.map(function (ci) { return weightOf(ci, ty); });
+        var rel = all.some(function (ci) { return picked(ci, ty); }) || (list && list.some(function (q) {
+          var d = dealNeed(q, ty);
+          return d.need.some(Boolean) || d.exact.some(Boolean);
+        }));
+        if (rel) { types.push({ fine: ty, size: ty.size, w: ty.w }); return; }
+        var key = ty.w.join(',');
+        if (byW[key]) byW[key].size += ty.size;
+        else types.push(byW[key] = { fine: null, size: ty.size, w: ty.w });
+      });
+      var J = types.length;
+      // 同一回合的暴击组要一样地分星
+      for (u = from; u <= to; u++) {
+        var cs = turnCrits[u - from];
+        var sig = function (ci) { var k = all.indexOf(ci); return ci.spec.stars + '|' + types.map(function (ty) { return ty.w[k]; }).join(','); };
+        if (cs.some(function (ci) { return sig(ci) !== sig(cs[0]); })) {
+          problems.push('T' + (u + 1) + ' 用到的几个暴击组的暴击星数、集星权重、集中度要一样（同一回合只分一次星；要打出的牌、绿卡打头可以不同）');
+          return null;
+        }
+      }
+      // 每个暴击组：要打出的牌（按合并后的种类编号）、权重
+      var plays = {}, weights = {};
+      all.forEach(function (ci, k) {
+        var roles = {}, anys = 0;
+        types.forEach(function (ty, j) {
+          if (!ty.fine) return;
+          var so = ci.spec.owners[ty.fine.owner];
+          if (!so || !so.cards) return;
+          var r = { must: 0, any: 0, plain: 0 };
+          ty.fine.members.forEach(function (x) {
+            if (!so.picks[x]) return;
+            if (so.roles[x] === 1) r.must++; else if (so.roles[x] === 2) r.any++; else r.plain++;
+          });
+          if (r.must + r.any + r.plain) { roles[j] = r; anys += r.any; }
+        });
+        plays[ci.id] = { roles: roles, k: Math.min(ci.spec.k || 0, anys), chain: !!ci.spec.chain };
+        weights[ci.id] = types.map(function (ty) { return ty.w[k]; });
+      });
+      // 发牌组的条件：每个条件 [回合, 种类, 张数, 仅含]
+      var checks = list ? list.map(function (q) {
+        var inc = [], ex = [];
+        types.forEach(function (ty, j) {
+          if (!ty.fine) return;
+          var d = dealNeed(q, ty.fine);
+          for (var t = 0; t < q.turns; t++) {
+            if (d.exact[t]) ex.push([t, j, d.need[t]]);
+            else if (d.need[t]) inc.push([t, j, d.need[t]]);
+          }
+        });
+        return { inc: inc, ex: ex };
+      }) : [];
+      // 逐一列出各回合的发法
+      var Tn = to - from + 1, N = 5 * S, total = 1, critTurns = [];
+      for (var t = 0; t < Tn; t++) {
+        total *= Deal.comb(N - 5 * t, 5);
+        if (turnCrits[t].length) critTurns.push(t);
+      }
+      var left = types.map(function (ty) { return ty.size; }), y = [], classes = [], byKey = new Map(), count = 0;
+      var code = function (row) { var c = 0; for (var j = 0; j < J; j++) c = c * 6 + row[j]; return c; };
+      var visit = function (w) {
+        if (++count > ENUM_LIMIT) throw new Error(TOO_MANY);
+        var m = 1;
+        if (list) {
+          m = 0;
+          checks.forEach(function (ck, a) {
+            for (var i = 0; i < ck.inc.length; i++) { var c = ck.inc[i]; if (y[c[0]][c[1]] < c[2]) return; }
+            for (i = 0; i < ck.ex.length; i++) { c = ck.ex[i]; if (y[c[0]][c[1]] !== c[2]) return; }
+            m |= 1 << a;
+          });
+          if (!mixed) m = m ? 1 : 0;
+        }
+        var key0 = shuffle ? code(y[0]) : 0, key = m + ':' + key0;
+        for (var i = 0; i < critTurns.length; i++) key += ',' + code(y[critTurns[i]]);
+        var cl = byKey.get(key);
+        if (!cl) {
+          cl = { w: 0, m: m, rows: y.map(function (r) { return r.slice(); }), key0: key0 };
+          byKey.set(key, cl);
+          classes.push(cl);
+        }
+        cl.w += w;
+      };
+      (function turn(t, w) {
+        if (t === Tn) { visit(w); return; }
+        var row = y[t] = new Array(J).fill(0);
+        (function walk(j, need, wt) {
+          if (!need) { turn(t + 1, wt); return; }
+          if (j === J) return;
+          var cap = 0;
+          for (var x = j; x < J; x++) cap += left[x];
+          if (cap < need) return;
+          for (var v = Math.min(need, left[j]); v >= 0; v--) {
+            row[j] = v;
+            var c = COMB[left[j]][v];
+            left[j] -= v;
+            walk(j + 1, need - v, wt * c);
+            left[j] += v;
+          }
+          row[j] = 0;
+        })(0, 5, w);
+      })(0, 1);
+      return { from: from, to: to, mixed: mixed, types: types, classes: classes, total: total, plays: plays, weights: weights,
+        hands: count, memo: new Map(), turnMemo: new Map(), specMemo: {} };
+    }
+
+    var rangeName = function (from, to) { return 'T' + (from + 1) + (to > from ? '–T' + (to + 1) : '') + ' '; };
+
+    /** 第 u 回合的打法（按条件分配时 which = 满足的条件集合），记住 */
+    function specAt(ctx, u, which) {
+      var key = u + ':' + JSON.stringify(which === undefined ? null : which);
+      return ctx.specMemo[key] || (ctx.specMemo[key] = specOf(u, which));
+    }
+
+    /** 第 u 回合发到 row（每种牌各几张）、按 spec 打时的分星结果：[{ c: [每个暴击组的暴击成功率], p }] */
+    function critDistFor(ctx, u, spec, row) {
+      var cs = spec.crits, key = u + '#' + cs.map(function (ci) { return ci.id; }).join(',') + '#' + row.join('');
+      var hit = ctx.memo.get(key);
+      if (hit) return hit;
+      var w0 = ctx.weights[cs[0].id], plays = cs.map(function (ci) { return ctx.plays[ci.id]; }), used = {}, cards = [];
+      plays.forEach(function (pl) { for (var j in pl.roles) used[j] = true; });
+      row.forEach(function (n, j) {
+        for (var c = 0; c < n; c++) cards.push({ w: w0[j], type: j, cls: (used[j] ? 't' + j : 'w') + ':' + w0[j] });
+      });
+      var dist = Crit.critDist(cards, cs[0].spec.stars, false, plays);
+      ctx.memo.set(key, dist);
+      return dist;
+    }
+
+    /**
+     * 第 u 回合（手牌 row）的值：W = 这一回合成功后的值。有暴击时 = Σ 分星的可能性 × 这样分星时的值（runTurn）。
+     * 没有全局额外 SL 时（W 只有一项）结果和 W 成正比，按回合、手牌记住比例
+     */
+    function turnValue(ctx, u, which, row, W) {
+      var spec = specAt(ctx, u, which), crit = spec.crits.length > 0;
+      var key = u + '|' + JSON.stringify(which === undefined ? null : which) + '|' + (crit ? row.join('') : '') + '|' + (W.length === 1 ? '' : Array.prototype.join.call(W, ','));
+      var hit = ctx.turnMemo.get(key);
+      if (!hit) {
+        var base = W.length === 1 ? new Float64Array([1]) : W;
+        if (!crit) hit = runTurn(spec, base, budget);
+        else {
+          hit = new Float64Array(base.length);
+          critDistFor(ctx, u, spec, row).forEach(function (d) {
+            var v = runTurn(withCrit(spec, d.c), base, budget);
+            for (var g = 0; g < base.length; g++) hit[g] += d.p * v[g];
+          });
+        }
+        ctx.turnMemo.set(key, hit);
+      }
+      return W.length === 1 ? new Float64Array([W[0] * hit[0]]) : hit;
+    }
+
+    /** 一类发牌从第 to 回合往前算到第 stop + 1 回合（stop = from − 1 时整轮）；不按条件分配、不满足发牌条件 = 失败 */
+    function classValue(ctx, cl, W, stop) {
+      if (!ctx.mixed && !cl.m) return new Float64Array(W.length);
+      var which = ctx.mixed ? whichSet(cl.m) : undefined;
+      for (var u = ctx.to; u > stop; u--) W = turnValue(ctx, u, which, cl.rows[u - ctx.from], W);
+      return W;
+    }
+
+    /** 有暴击、不能洗牌的一轮：Σ 各类的组合数 × 这类的值 ÷ 全部 */
+    function critBlockValue(ctx, W) {
+      var out = new Float64Array(W.length);
+      ctx.classes.forEach(function (cl) {
+        var v = classValue(ctx, cl, W, ctx.from - 1);
+        for (var g = 0; g < W.length; g++) out[g] += cl.w * v[g];
+      });
+      for (var g = 0; g < W.length; g++) out[g] /= ctx.total;
+      return out;
+    }
+
+    /** 有暴击、能洗牌的一轮：按第 1 回合的手牌（+ 第 1 回合的打法）分组，见 shuffleRound */
+    function critUnits(ctx, W) {
+      var units = [], byKey = {}, firsts = {}, from = ctx.from;
+      ctx.classes.forEach(function (cl) {
+        var which = ctx.mixed ? whichSet(cl.m) : undefined;
+        var spec = specAt(ctx, from, which), key = cl.key0 + '|' + sigOf(spec), Wc = classValue(ctx, cl, W, from);
+        firsts[cl.key0] = true;
+        var un = byKey[key];
+        if (!un) units.push(un = byKey[key] = { spec: spec, row: cl.rows[0], W: new Float64Array(W.length), w: 0, n: 0 });
+        un.w += cl.w / ctx.total;
+        un.n += cl.w;
+        for (var g = 0; g < W.length; g++) un.W[g] += cl.w * Wc[g];
+      });
+      units.forEach(function (un) {
+        for (var g = 0; g < un.W.length; g++) un.W[g] /= un.n;
+        un.dist = un.spec.crits.length ? critDistFor(ctx, from, un.spec, un.row) : null;
+      });
+      return { units: units, hands: Object.keys(firsts).length };
+    }
+
+    /** 有暴击的一轮的因子（不洗牌时的值；能洗牌时外面再包一层 shuffleFactor） */
+    function critFactor(p, from, to, mixed, shuffle) {
+      var names = [];
+      for (var u = from; u <= to; u++) critsAt(u).forEach(function (ci) { if (names.indexOf(ci.name) < 0) names.push(ci.name); });
+      var f = { kind: 'crit', turn: from, to: to, name: p ? p.name : names.join('、'), crits: names, deal: p ? p.rate : null, mixed: mixed, rate: null };
+      if (problems.length) return f;                     // 有组没输入完整：整个方案都不能算
+      var ctx = critContext(p, from, to, mixed, shuffle);
+      if (!ctx) return f;
+      f.ctx = ctx;
+      f.classes = ctx.classes.length;
+      f.hands = ctx.hands;
+      f.rate = critBlockValue(ctx, new Float64Array([1]))[0];
+      return f;
+    }
+
     var describe = function (t) {                        // 一个回合放了哪些组（因子的名称）
       return [buffs[t], kills[t], ebuffs[t], sends[t], counters[t]].filter(Boolean).map(function (x) { return x.name; }).join(' + ');
     };
@@ -576,9 +906,14 @@
       for (t = 0; t < n;) {
         var pi = cover[t], p = pi >= 0 ? placements[pi] : null;
         var to = p ? p.at + p.shown - 1 : t, f = [];
-        var mixed = false, mf = null;
+        var mixed = false, mf = null, cf = null;
         for (var v = t; v <= to; v++) if (splits[v]) mixed = true;
-        if (mixed) {
+        var hasCrit = false;
+        for (v = t; v <= to; v++) if (critsAt(v).length) hasCrit = true;
+        if (hasCrit) {                                     // 有暴击：这一轮（含发牌）合成一项，按发牌情况和分星逐一算
+          cf = critFactor(p, t, to, mixed, !!(p && p.sl > 0));
+          f.push(cf);
+        } else if (mixed) {
           mf = mixFactor(p, t, to);
           f.push(mf);
         } else {
@@ -588,7 +923,7 @@
           }
           if (p && p.rate !== 1) f.push({ kind: 'deal', turn: p.at, to: p.end, name: p.name, rate: p.rate });
         }
-        var bs = { mixed: mixed, shuffle: !!(p && p.sl > 0), from: t, to: to, factor: mf, placement: p };
+        var bs = { mixed: mixed, shuffle: !!(p && p.sl > 0), from: t, to: to, factor: mf, placement: p, crit: cf ? cf.ctx || null : null, hasCrit: hasCrit };
         if (bs.shuffle) {                                  // 能洗牌：这一轮的几项合成一项（第 1 回合失败时可以洗牌重来）
           var sf = shuffleFactor(bs, f);
           f = sf.rate === 1 ? [] : [sf];
@@ -599,8 +934,8 @@
         t = to + 1;
       }
     } catch (e) {
-      if (e.message !== TOO_BIG) throw e;
-      problems.push(TOO_BIG);
+      if (e.message !== TOO_BIG && e.message !== TOO_MANY) throw e;
+      problems.push(e.message);
     }
 
     /**
@@ -615,45 +950,12 @@
      * 返回 { value: 这一轮开始时各 g 的值, steps: [S_0 … S_D 的开始值（各 g）], hands: 手牌分几组, buffs: 有没有我方 buff }
      */
     function shuffleRound(b, W) {
-      var p = b.placement, from = b.from, to = b.to, Gd = W.length, D = p.sl, ex = extras[from];
-      var hands = handsOf(p, b.mixed), M = hands.length ? hands[0].exact.length : 0, used = [];
-      hands.forEach(function (h) { h.exact.forEach(function (c, m) { if (c) used[m] = true; }); });
-      var whichOf = function (m) {
-        if (!m) return 'other';
-        var set = [];
-        for (var k = 0; (1 << k) <= m; k++) if ((m >> k) & 1) set.push(k);
-        return set;
-      };
-      // 每种「恰好满足的条件集合」m：第 2 回合起的值 chain[m]；第 1 回合的打法相同的 m 合成一组
-      var chain = [], groups = [], bySig = {};
-      for (var m = 0; m < M; m++) {
-        if (!used[m]) continue;
-        var Wm = W;
-        if (!b.mixed && !m) Wm = new Float64Array(Gd);   // 不满足发牌组的条件 = 失败
-        else for (var u = to; u > from; u--) Wm = runTurn(b.mixed && splits[u] ? specOf(u, whichOf(m)) : specOf(u), Wm, budget);
-        chain[m] = Wm;
-        var spec = b.mixed && splits[from] ? specOf(from, whichOf(m)) : specOf(from), sig = sigOf(spec);
-        if (!bySig[sig]) groups.push(bySig[sig] = { spec: spec, masks: [] });
-        bySig[sig].masks.push(m);
-      }
-      // 一手牌（+ 看得出来的那组打法）：比例 w，第 1 回合成功后的值 W（后面回合的牌还看不到，按比例平均）
-      var total = 0, units = [], byKey = {};
-      hands.forEach(function (h) { h.exact.forEach(function (c) { total += c; }); });
-      hands.forEach(function (h) {
-        groups.forEach(function (G, gi) {
-          var cnt = 0, Wg = new Float64Array(Gd);
-          G.masks.forEach(function (m) { cnt += h.exact[m]; });
-          if (!cnt) return;
-          G.masks.forEach(function (m) { if (h.exact[m]) for (var g = 0; g < Gd; g++) Wg[g] += h.exact[m] * chain[m][g] / cnt; });
-          var key = gi + ':' + Array.from(Wg).join(',');
-          if (byKey[key]) byKey[key].w += cnt / total;
-          else units.push(byKey[key] = { spec: G.spec, W: Wg, w: cnt / total });
-        });
-      });
+      var p = b.placement, from = b.from, Gd = W.length, D = p.sl, ex = extras[from];
+      var built = b.crit ? critUnits(b.crit, W) : dealUnits(b, W), units = built.units;
       // buff 状态 β：0 = 还没放技能；每组 buff 两种：放了、成功 / 放了、失败（没放 buff 的打法洗牌后还是 0）
       var betaIx = {}, nb = 1;
-      groups.forEach(function (G) {
-        G.spec.clusters.forEach(function (cl) {
+      units.forEach(function (un) {
+        un.spec.clusters.forEach(function (cl) {
           if (cl.buff && !betaIx[cl.buff.id]) { betaIx[cl.buff.id] = { ok: nb, fail: nb + 1 }; nb += 2; }
         });
       });
@@ -682,13 +984,24 @@
         for (var bi = 1; bi < nb; bi++) if (!out[bi]) out[bi] = prev ? prev[bi] : new Float64Array(NR);   // 没有这组 buff 的打法：只能再洗
         return out;
       }
+      /** 有暴击时：看到手牌后分星，按分星的结果加权（洗不洗只看手牌，不看分星） */
+      function unitValue(un, prev) {
+        if (!un.dist) return handValue(un.spec, un.W, prev);
+        var acc = null;
+        un.dist.forEach(function (d) {
+          var v = handValue(withCrit(un.spec, d.c), un.W, prev);
+          if (!acc) acc = v.map(function () { return new Float64Array(NR); });
+          for (var bi = 0; bi < nb; bi++) for (var r = 0; r < NR; r++) acc[bi][r] += d.p * v[bi][r];
+        });
+        return acc;
+      }
       var prev = null, steps = [];
       for (var x = 0; x <= D; x++) {
         var cur = [];
         for (var bi = 0; bi < nb; bi++) cur.push(new Float64Array(NR));
         var back = prev && prev.map(refill);
         units.forEach(function (un) {
-          var vals = handValue(un.spec, un.W, back);
+          var vals = unitValue(un, back);
           for (var bi = 0; bi < nb; bi++) {
             var v = vals[bi], pv = back && back[bi], acc = cur[bi];   // 直接洗牌
             for (var r = 0; r < NR; r++) acc[r] += un.w * (pv && pv[r] > v[r] ? pv[r] : v[r]);
@@ -697,7 +1010,42 @@
         prev = cur;
         steps.push(cur[0].slice(dims.start, dims.start + Gd));
       }
-      return { value: steps[D], steps: steps, hands: hands.length, buffs: nb > 1 };
+      return { value: steps[D], steps: steps, hands: built.hands, buffs: nb > 1 };
+    }
+
+    /** 没有暴击的一轮：按第 1 回合的手牌（deal.js 的 firstTurnHands）分成几组，每组 = { spec: 第 1 回合的打法, W: 第 1 回合成功后的值, w: 比例 } */
+    function dealUnits(b, W) {
+      var p = b.placement, from = b.from, to = b.to, Gd = W.length;
+      var hands = handsOf(p, b.mixed), M = hands.length ? hands[0].exact.length : 0, used = [];
+      hands.forEach(function (h) { h.exact.forEach(function (c, m) { if (c) used[m] = true; }); });
+      var whichOf = function (m) { return whichSet(m); };
+      // 每种「恰好满足的条件集合」m：第 2 回合起的值 chain[m]；第 1 回合的打法相同的 m 合成一组
+      var chain = [], groups = [], bySig = {};
+      for (var m = 0; m < M; m++) {
+        if (!used[m]) continue;
+        var Wm = W;
+        if (!b.mixed && !m) Wm = new Float64Array(Gd);   // 不满足发牌组的条件 = 失败
+        else for (var u = to; u > from; u--) Wm = runTurn(b.mixed && splits[u] ? specOf(u, whichOf(m)) : specOf(u), Wm, budget);
+        chain[m] = Wm;
+        var spec = b.mixed && splits[from] ? specOf(from, whichOf(m)) : specOf(from), sig = sigOf(spec);
+        if (!bySig[sig]) groups.push(bySig[sig] = { spec: spec, masks: [] });
+        bySig[sig].masks.push(m);
+      }
+      // 一手牌（+ 看得出来的那组打法）：比例 w，第 1 回合成功后的值 W（后面回合的牌还看不到，按比例平均）
+      var total = 0, units = [], byKey = {};
+      hands.forEach(function (h) { h.exact.forEach(function (c) { total += c; }); });
+      hands.forEach(function (h) {
+        groups.forEach(function (G, gi) {
+          var cnt = 0, Wg = new Float64Array(Gd);
+          G.masks.forEach(function (m) { cnt += h.exact[m]; });
+          if (!cnt) return;
+          G.masks.forEach(function (m) { if (h.exact[m]) for (var g = 0; g < Gd; g++) Wg[g] += h.exact[m] * chain[m][g] / cnt; });
+          var key = gi + ':' + Array.from(Wg).join(',');
+          if (byKey[key]) byKey[key].w += cnt / total;
+          else units.push(byKey[key] = { spec: G.spec, W: Wg, w: cnt / total });
+        });
+      });
+      return { units: units, hands: hands.length };
     }
 
     /** 发牌组的手牌分组；不按条件分配时只分「满足 / 不满足」。没有分组数据时当作第 1 回合的牌决定一切 */
@@ -718,7 +1066,7 @@
     /** 一个回合的打法的标识：打法完全相同的两种情况看不出区别 */
     function sigOf(spec) {
       var id = function (x) { return x ? x.id : ''; };
-      var lineSig = function (L) { var pl = L.play; return [id(L.kill), id(pl.ebuff), id(pl.send), id(pl.sfail), id(pl.counter)].join(','); };
+      var lineSig = function (L) { var pl = L.play; return [id(L.kill), id(pl.ebuff), id(pl.send), id(pl.sfail), id(pl.counter), id(L.crit)].join(','); };
       return spec.clusters.map(function (cl) {
         return id(cl.buff) + ':' + cl.lines.map(lineSig).sort().join(';') + '/' + cl.failLines.map(lineSig).sort().join(';');
       }).sort().join('|');
@@ -794,6 +1142,11 @@
       for (var i = blockSpecs.length - 1; i >= 0; i--) {
         var b = blockSpecs[i];
         var p = b.placement;
+        if (b.crit) {                                      // 有暴击的一轮（含发牌；能洗牌时也在里面）
+          W = b.shuffle ? shuffleRound(b, W).value : critBlockValue(b.crit, W);
+          globalTable.unshift({ from: b.from, to: b.to, W: Array.from(W), crit: true, shuffle: b.shuffle });
+          continue;
+        }
         if (b.shuffle) {                                   // 能洗牌的一轮（全局额外 SL 不能用来洗牌）
           W = shuffleRound(b, W).value;
           globalTable.unshift({ from: b.from, to: b.to, W: Array.from(W), shuffle: true });
@@ -829,7 +1182,7 @@
     var weakest = null;
     factors.forEach(function (x) { if (x.rate !== null && (!weakest || x.rate < weakest.rate)) weakest = x; });
     return { turns: n, value: value, base: base, global: G, problems: problems, notes: notes, placements: placements, cover: cover,
-      kills: kills, sends: sends, buffs: buffs, ebuffs: ebuffs, kfails: kfails, sfails: sfails, counters: counters, extras: extras, splits: splits,
+      kills: kills, sends: sends, buffs: buffs, ebuffs: ebuffs, kfails: kfails, sfails: sfails, counters: counters, crits: crits, extras: extras, splits: splits,
       blocks: blocks, factors: factors, weakest: weakest, globalTable: globalTable };
   }
 
@@ -847,7 +1200,7 @@
     ensureTurns(plan, Math.min(MAX_TURNS, end + 1));
   }
 
-  var PER_TURN = ['kill', 'split', 'send', 'buff', 'ebuff', 'kfail', 'sfail', 'extra', 'counter'];
+  var PER_TURN = ['kill', 'split', 'send', 'buff', 'ebuff', 'kfail', 'sfail', 'extra', 'counter', 'crit'];
 
   function ensureTurns(plan, n) {
     while (plan.turns < n) {
@@ -857,7 +1210,7 @@
   }
 
   var api = { MAX_TURNS: MAX_TURNS, MAX_EXTRA: MAX_EXTRA, MAX_GLOBAL: MAX_GLOBAL, STAGES: STAGES, PER_TURN: PER_TURN,
-    evaluate: evaluate, placeDeal: placeDeal, ensureTurns: ensureTurns, withSL: withSL, extraOf: extraOf };
+    evaluate: evaluate, placeDeal: placeDeal, ensureTurns: ensureTurns, withSL: withSL, extraOf: extraOf, ENUM_LIMIT: ENUM_LIMIT };
   if (typeof module === 'object' && module.exports) module.exports = api;
   else root.Combo = api;
 })(typeof self !== 'undefined' ? self : this);

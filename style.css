@@ -636,6 +636,7 @@ button:disabled { opacity: 0.4; cursor: default; }
 .gchip.deal { border-left: 4px solid var(--gold); }
 .gchip.send { border-left: 4px solid var(--sl); }
 .gchip.buff { border-left: 4px solid var(--quick); }
+.gchip.crit { border-left: 4px solid var(--buster); }
 .gchip.selected { border-color: var(--accent); background: var(--accent-soft); box-shadow: 0 0 0 2px var(--focus); }
 
 /* 回合表：横竖转置，每列一个回合（列宽在 combo-app.js 里设置），回合多时左右滑动，第一列（各行名称）固定 */
@@ -691,6 +692,7 @@ button:disabled { opacity: 0.4; cursor: default; }
 .tl-item.deal { border-left: 4px solid var(--gold); }
 .tl-item.send { border-left: 4px solid var(--sl); }
 .tl-item.buff { border-left: 4px solid var(--quick); }
+.tl-item.crit { border-left: 4px solid var(--buster); }
 .tl-item.buff.enemy { border-left-color: var(--sl); border-left-style: dashed; }
 .tl-slot small { display: block; margin-top: 2px; font-size: 11px; overflow-wrap: anywhere; }
 .tl-slot.small, .tl-item.small { min-height: 38px; }
@@ -766,9 +768,9 @@ button:disabled { opacity: 0.4; cursor: default; }
 .combo-factors .mix-detail { display: block; padding: 2px 0 4px 12px; border-top: 0; font-size: 12px; color: var(--muted); }
 .combo-factors .mix-note { color: var(--gold); }
 .tl-slot.target, .tl-item.target, .drop-kill [data-slot="kill"], .drop-kill [data-slot="counter"], .drop-deal [data-slot="deal"], .drop-send [data-slot="send"],
-.drop-buff [data-slot="buff"], .drop-buff [data-slot="ebuff"] { border-color: var(--accent); }
+.drop-buff [data-slot="buff"], .drop-buff [data-slot="ebuff"], .drop-crit [data-slot="crit"] { border-color: var(--accent); }
 .tl-slot.target, .drop-kill .tl-slot[data-slot="kill"], .drop-kill .tl-slot[data-slot="counter"], .drop-deal .tl-slot[data-slot="deal"], .drop-send .tl-slot[data-slot="send"],
-.drop-buff .tl-slot[data-slot="buff"], .drop-buff .tl-slot[data-slot="ebuff"] { color: var(--accent); background: var(--accent-soft); }
+.drop-buff .tl-slot[data-slot="buff"], .drop-buff .tl-slot[data-slot="ebuff"], .drop-crit .tl-slot[data-slot="crit"] { color: var(--accent); background: var(--accent-soft); }
 .drop-hover { box-shadow: 0 0 0 3px var(--focus); background: var(--accent-soft) !important; }
 .turn-bar { display: flex; align-items: center; gap: 8px; margin-top: 10px; }
 .turn-bar #turnMinus, .turn-bar #turnPlus { width: 36px; padding: 4px 0; font-size: 16px; }
@@ -793,6 +795,7 @@ button:disabled { opacity: 0.4; cursor: default; }
 .drag-ghost.deal { border-color: var(--gold); }
 .drag-ghost.send { border-color: var(--sl); }
 .drag-ghost.buff { border-color: var(--quick); }
+.drag-ghost.crit { border-color: var(--buster); }
 body.dragging, body.dragging * { cursor: grabbing !important; user-select: none; -webkit-user-select: none; }
 
 [hidden] { display: none !important; }
@@ -877,3 +880,28 @@ body.dragging, body.dragging * { cursor: grabbing !important; user-select: none;
 .lp-problem { color: var(--danger); font-size: 12px; }
 .lp-note { color: var(--muted); font-size: 12px; }
 .lp-box .modal-actions { position: sticky; bottom: -14px; margin: 8px -16px -14px; padding: 10px 16px 14px; background: var(--surface); border-top: 1px solid var(--border); }
+
+/* 暴击概率：每名从者的集星权重、配卡下面的「打出 / 暴击」 */
+.cards-3 { grid-template-columns: repeat(3, minmax(0, 1fr)); margin-top: 4px; }
+.crit-cls { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; margin: 8px 0 4px; }
+.crit-cls .option-hint { margin-top: 0; }
+.cls-pick, #critCopy {
+  font: inherit;
+  font-size: 14px;
+  padding: 6px 8px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: var(--bg);
+  color: var(--text);
+}
+#critCopy { width: 100%; }
+.crit-copy { margin-top: 10px; }
+.crit-sub { margin-top: 14px; }
+.crit-stars { margin-top: 12px; }
+.crit-grid { margin-top: 4px; }
+.role { width: 100%; height: 32px; padding: 0; border-radius: 8px; font-size: 13px; font-weight: 600; background: var(--bg); }
+.role.role-1 { background: var(--danger); border-color: var(--danger); color: #fff; }
+.role.role-2 { background: var(--gold-soft); border-color: var(--gold); color: var(--text); }
+.role.role-0 { color: var(--muted); }
+.role-off { display: block; height: 32px; }
+.crit-k-of { margin-left: 6px; font-size: 13px; color: var(--muted); }

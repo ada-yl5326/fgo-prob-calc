@@ -5,7 +5,7 @@
   'use strict';
 
   const G = window.Groups;
-  const Kill = window.KillApp, Deal = window.DealApp, Buff = window.BuffApp, Send = window.SendApp, Combo = window.ComboApp;
+  const Kill = window.KillApp, Deal = window.DealApp, Buff = window.BuffApp, Send = window.SendApp, Combo = window.ComboApp, Crit = window.CritApp;
   const pct = Kill.formatPct, short = Kill.formatShort;
   const SCALE = 2;                                       // 输出 2 倍像素，手机上看得清楚
   const BASE_W = 560;                                    // 图片的逻辑宽度（回合多时会加宽）
@@ -64,6 +64,38 @@
     if (compact) rows.push(['发牌概率', res ? pct(res.probability) : e.message]);
     out.push({ t: 'kv', rows });
     if (!res && !compact) out.push({ t: 'note', text: e.message });
+    return out;
+  }
+
+  /** 暴击概率：暴击组 */
+  function critBlocks(g, compact) {
+    const d = g.data, e = Crit.evaluate(d), out = [];
+    if (!compact) out.push({ t: 'head', title: '暴击概率', sub: g.name });
+    else out.push({ t: 'section', text: '暴击组「' + g.name + '」' });
+    if (e.status === 'ok' && !compact) {
+      const f = Kill.frequencyText(e.r.total, 1 - e.r.total, '成功', '失败');
+      out.push({ t: 'big', label: '暴击成功率（发到选中的牌并且暴击）', value: pct(e.r.total), notes: f ? [f] : [] });
+    }
+    const ROLE = ['', '必须', '任选'];
+    let anys = 0;
+    const owners = d.owners.slice(0, d.servants).map((o, i) => {
+      const marks = o.marked.map((m, k) => (m ? k + 1 : 0)).filter(Boolean);
+      const colors = o.deck ? ['B', 'A', 'Q'].filter((c) => num(o.colors[c])).map((c) => c + ' ' + num(o.colors[c]) + '%') : [];
+      const gather = [num(o.gather) ? num(o.gather) + '%' : ''].concat(colors).filter(Boolean).join('，');
+      const picks = o.deck ? o.picks.map((p, k) => {
+        if (!p) return '';
+        if (o.roles[k] === 2) anys++;
+        return '第' + (k + 1) + '张' + o.deck[k] + (o.roles[k] ? ROLE[o.roles[k]] : '不暴');
+      }).filter(Boolean).join('、') : '';
+      return [String(i + 1), { text: (o.deck || '不指定') + (marks.length ? '（纹章 ' + marks.join('、') + '）' : ''), cards: !!o.deck }, blank(o.weight),
+        { text: gather || '—', cards: colors.length > 0 }, { text: picks || '—', cards: !!picks }];
+    });
+    const rows = [['场上人数', d.servants + ' 人'], ['暴击星数', blank(d.stars)], ['绿卡打头', d.chain ? '有（或 Mighty Chain，+20%）' : '没有']];
+    if (anys) rows.push(['任选的牌', '至少 ' + Math.min(d.k, anys) + ' 张暴击']);
+    if (compact) rows.push(['暴击成功率', e.status === 'ok' ? pct(e.r.total) : e.message]);
+    out.push({ t: 'kv', rows });
+    out.push({ t: 'table', title: '从者', head: ['从者', '配卡', '集星权重', '集中度', '要打出'], rows: owners });
+    if (e.status !== 'ok' && !compact) out.push({ t: 'note', text: e.message });
     return out;
   }
 
@@ -159,6 +191,7 @@
     if (withGroups) {
       const used = Combo.usedGroups();
       for (const g of used.deal) out.push(...dealBlocks(g, true));
+      for (const g of used.crit) out.push(...critBlocks(g, true));
       for (const g of used.buff) out.push(...buffBlocks(g, true));
       for (const g of used.kill) out.push(...killBlocks(g, true));
       for (const g of used.send) out.push(...await sendBlocks(g, true));
@@ -169,6 +202,7 @@
   const PAGES = {
     kill: { name: '击破概率', blocks: () => killBlocks(Kill.store.active()), group: () => Kill.store.active().name },
     deal: { name: '发牌概率', blocks: () => dealBlocks(Deal.store.active()), group: () => Deal.store.active().name },
+    crit: { name: '暴击概率', blocks: () => critBlocks(Crit.store.active()), group: () => Crit.store.active().name },
     buff: { name: 'buff成功率', blocks: () => buffBlocks(Buff.store.active()), group: () => Buff.store.active().name },
     send: { name: '送人概率', blocks: () => sendBlocks(Send.store.active()), group: () => Send.store.active().name },
     combo: { name: '综合击破概率', blocks: (opt) => comboBlocks(opt), group: () => '方案', option: '附上方案里用到的各组的主要输入' },
@@ -383,7 +417,7 @@
     return y + H + 12;
   }
 
-  const KIND_COLOR = (C) => ({ deal: C.gold, buff: C.quick, ebuff: C.sl, kill: C.accent, send: C.sl });
+  const KIND_COLOR = (C) => ({ deal: C.gold, crit: C.B, buff: C.quick, ebuff: C.sl, kill: C.accent, send: C.sl });
 
   /** 回合表：每列一个回合（分了条件的回合分小列），每行一个阶段 */
   function drawGrid(ctx, m, x, y, w, C, draw) {
@@ -584,7 +618,7 @@
   }
 
   // 每个页面的结果下面放一个按钮
-  [['kill', 'viewKill'], ['deal', 'viewDeal'], ['buff', 'viewBuff'], ['send', 'viewSend'], ['combo', 'viewCombo']].forEach(([page, id]) => {
+  [['kill', 'viewKill'], ['deal', 'viewDeal'], ['crit', 'viewCrit'], ['buff', 'viewBuff'], ['send', 'viewSend'], ['combo', 'viewCombo']].forEach(([page, id]) => {
     const result = document.querySelector('#' + id + ' .result');
     if (!result) return;
     const row = document.createElement('div');

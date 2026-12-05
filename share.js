@@ -15,8 +15,8 @@
   'use strict';
 
   var APP = 'Laplace NS';
-  var FORMAT = 7;                                        // 文件格式的版本：以后改格式时加 1，并继续能读旧版本（2 = v0.8 起伤害维度可以增减；3 = v0.9 起有送人组；4 = v1.0 起有 buff 组；5 = v1.1 起从者有受击要求；6 = v1.4 起送人组有「至少退场 n 人」、目标权重和特性，没有被攻击权重；7 = v1.6 起方案里有反击）
-  var COMPACT = 8;                                       // 紧凑格式（分享码）的版本，见 compact()
+  var FORMAT = 8;                                        // 文件格式的版本：以后改格式时加 1，并继续能读旧版本（2 = v0.8 起伤害维度可以增减；3 = v0.9 起有送人组；4 = v1.0 起有 buff 组；5 = v1.1 起从者有受击要求；6 = v1.4 起送人组有「至少退场 n 人」、目标权重和特性，没有被攻击权重；7 = v1.6 起方案里有反击；8 = v1.8 起有暴击组）
+  var COMPACT = 9;                                       // 紧凑格式（分享码）的版本，见 compact()
   var MODES = ['atLeast', 'exactly', 'atMost'];          // 二项分布 buff：至少 / 恰好 / 至多
   var DECKS = ['BBBAQ', 'BBAAQ', 'BBAQQ', 'BAAQQ', 'BAAAQ', 'BAQQQ'];
   var ROLES = ['must', 'may', 'keep', 'immortal'];       // 送人组的从者角色：要退场 / 可以退场 / 不能退场 / 不会死
@@ -60,20 +60,23 @@
     return {
       name: String(obj.name || '导入的工作目录').slice(0, 30),
       data: { kill: { groups: groups(d.kill) }, deal: { groups: groups(d.deal) }, send: { groups: groups(d.send) }, buff: { groups: groups(d.buff) },
-        combo: d.combo && typeof d.combo === 'object' ? d.combo : null },
+        crit: { groups: groups(d.crit) }, combo: d.combo && typeof d.combo === 'object' ? d.combo : null },
     };
   }
 
   // ---------- 紧凑格式（分享码用）----------
-  // [8, 名称, 伤害组们, 发牌组们, 方案, 送人组们, buff 组们]；组用在数组里的位置（从 1 开始）互相引用，0 = 没有。
+  // [9, 名称, 伤害组们, 发牌组们, 方案, 送人组们, buff 组们, 暴击组们]；组用在数组里的位置（从 1 开始）互相引用，0 = 没有。
   //   伤害组：[名称, [主目标各维度的均伤], HP, SL, [[AOE 1 各维度的均伤…, AOE 1 HP], …]]（末尾空的项省略）
   //   （版本 2 = v0.7 以前，主目标固定 4 维、AOE 目标 1 维：[名称, 4 张卡的均伤, HP, SL, [AOE 1 群体伤害, AOE 1 HP, …]]，仍然能读）
   //   发牌组：[名称, 人数 × 10 + 回合范围, 「配卡+纹章位」用 | 隔开, [[15 位选牌, 仅含位, 不能有位], …], 正在编辑第几种条件]
   //   方案：[回合数, 各回合的伤害组, [[第几回合, 发牌组], …], [分条件的回合, …], 各回合的送人组, 各回合的我方 buff 组, 各回合的敌方 buff 组,
   //          各回合的「我方 buff 失败时」伤害组, 各回合的「敌方 buff 失败时」送人组, 各回合的额外 SL（[我方 buff, 击破, 敌方 buff, 送人, 发牌]（末尾的 0 省略）或 0）, 全局额外 SL,
-  //          各回合的反击（伤害组；0 = 没加反击，-1 = 加了反击、没放组）]
+  //          各回合的反击（伤害组；0 = 没加反击，-1 = 加了反击、没放组）, 各回合的暴击组]
   //     分条件的回合：[第几回合, [各条件的伤害组], 其他, [各条件的送人组], 其他的送人组, [我方 buff 组], 其他的, [敌方 buff 组], 其他的,
-  //                    [我方 buff 失败时的伤害组], 其他的, [敌方 buff 失败时的送人组], 其他的, [各条件的反击伤害组], 其他的]（末尾空的项省略）
+  //                    [我方 buff 失败时的伤害组], 其他的, [敌方 buff 失败时的送人组], 其他的, [各条件的反击伤害组], 其他的, [各条件的暴击组], 其他的]（末尾空的项省略）
+  //   暴击组：[名称, 人数 × 10 + 绿卡打头（1 / 0）, 暴击星数, 任选的牌里至少几张暴击, 从者们]
+  //     从者：[配卡 + 纹章位, 集星权重, 集中度, B 卡集中度, A 卡集中度, Q 卡集中度, 5 位要打出的牌（0 不打出，1 必须暴击，2 任选，3 打出、不需要暴击）]（末尾空的项省略）
+  //   （版本 8 = v1.6 ~ v1.7，没有暴击组，仍然能读）
   //   buff 组：[名称, buff 们]；buff：[名称, 成功率, SL]（普通）或 [名称, 成功率, SL, 1, 判定次数, 命中次数, 至少 0 / 恰好 1 / 至多 2, 分别填 ? 1 : 0, [每次的成功率]]
   //   （版本 4 = v0.9，没有 buff 组，方案里没有 buff、失败时、额外 SL，仍然能读）
   //   送人组：[名称, 敌人们, 从者们, 有后备队友 ? 1 : 0, SL, 「可以退场」的从者里至少退场几人（0 = 不要求，省略）]
@@ -186,9 +189,40 @@
     return { id: 'b' + (i + 1), name: str(r[0]), data: { items: items } };
   }
 
+  /** 暴击组 → 紧凑格式 */
+  function compactCrit(g) {
+    var x = g.data || {};
+    var owners = trim(arr(x.owners).map(function (o) {
+      o = o || {};
+      var m = 0, c = o.colors || {}, roles = arr(o.roles);
+      arr(o.marked).forEach(function (on, i) { if (on) m |= 1 << i; });
+      var picks = arr(o.picks).map(function (p, k) { return p ? [3, 1, 2][int(roles[k], 0, 2) || 0] : 0; }).join('').replace(/0+$/, '');
+      return trim([o.deck ? o.deck + (m ? m : '') : '', num(o.weight), num(o.gather), num(c.B), num(c.A), num(c.Q), picks], function (v) { return v === ''; });
+    }), function (v) { return !v.length; });
+    return trim([str(g.name), (x.servants === 2 ? 2 : 3) * 10 + (x.chain ? 1 : 0), num(x.stars), int(x.k, 1, 3) || 1, owners], blank);
+  }
+
+  function expandCrit(r, i) {
+    r = arr(r);
+    var sv = int(r[1], 0, 99) || 30;
+    var owners = [0, 1, 2].map(function (o) {
+      var x = arr(arr(r[4])[o]);
+      var m = /^([BAQ]{5})(\d*)$/.exec(str(x[0]));
+      var bitsOf = m && m[2] ? Number(m[2]) : 0;
+      var digits = (str(x[6]) + '00000').slice(0, 5).split('').map(Number);
+      return { deck: m ? m[1] : '', marked: [0, 1, 2, 3, 4].map(function (k) { return !!(bitsOf & (1 << k)); }),
+        weight: str(x[1]), gather: str(x[2]), colors: { B: str(x[3]), A: str(x[4]), Q: str(x[5]) },
+        picks: digits.map(function (v) { return v > 0; }), roles: digits.map(function (v) { return v === 1 || v === 2 ? v : 0; }) };
+    });
+    return { id: 'c' + (i + 1), name: str(r[0]),
+      data: { servants: Math.floor(sv / 10) === 2 ? 2 : 3, stars: str(r[2]), chain: sv % 10 === 1, k: int(r[3], 1, 3) || 1, owners: owners } };
+  }
+
   function compact(file) {
     var d = file.data, plan = d.combo;
-    var kIndex = {}, dIndex = {}, sIndex = {}, bIndex = {}, sendGroups = d.send ? arr(d.send.groups) : [], buffGroups = d.buff ? arr(d.buff.groups) : [];
+    var kIndex = {}, dIndex = {}, sIndex = {}, bIndex = {}, cIndex = {}, sendGroups = d.send ? arr(d.send.groups) : [], buffGroups = d.buff ? arr(d.buff.groups) : [];
+    var critGroups = d.crit ? arr(d.crit.groups) : [];
+    critGroups.forEach(function (g, i) { cIndex[g.id] = i + 1; });
     d.kill.groups.forEach(function (g, i) { kIndex[g.id] = i + 1; });
     d.deal.groups.forEach(function (g, i) { dIndex[g.id] = i + 1; });
     sendGroups.forEach(function (g, i) { sIndex[g.id] = i + 1; });
@@ -230,7 +264,7 @@
           var row = [i, cells(sp.alts, kIndex), kIndex[sp.other] || 0, cells(sp.sends, sIndex), sIndex[sp.sendOther] || 0,
             cells(sp.buffs, bIndex), bIndex[sp.buffOther] || 0, cells(sp.ebuffs, bIndex), bIndex[sp.ebuffOther] || 0,
             cells(sp.kfails, kIndex), kIndex[sp.kfailOther] || 0, cells(sp.sfails, sIndex), sIndex[sp.sfailOther] || 0,
-            cells(sp.counters, kIndex), kIndex[sp.counterOther] || 0];
+            cells(sp.counters, kIndex), kIndex[sp.counterOther] || 0, cells(sp.crits, cIndex), cIndex[sp.critOther] || 0];
           while (row.length > 3 && none(row[row.length - 1])) row.pop();     // 前三项（第几回合、各条件的伤害组、其他）一定保留
           return row;
         }).filter(Boolean),
@@ -241,16 +275,18 @@
           return v.some(Boolean) ? trim(v, zero) : 0;
         }), zero),
         int(plan.global, 0, 99) || 0,
-        trim(arr(plan.counter).map(function (id) { return typeof id === 'string' ? kIndex[id] || -1 : 0; }), zero)];
+        trim(arr(plan.counter).map(function (id) { return typeof id === 'string' ? kIndex[id] || -1 : 0; }), zero), refs(plan.crit, cIndex)];
       trim(C, function (v) { return v === 0 || (Array.isArray(v) && !v.length); });
     }
-    return [COMPACT, str(file.name), K, D, C, sendGroups.map(compactSend), buffGroups.map(compactBuff)];
+    var out = [COMPACT, str(file.name), K, D, C, sendGroups.map(compactSend), buffGroups.map(compactBuff)];
+    if (critGroups.length) out.push(critGroups.map(compactCrit));
+    return out;
   }
 
   /** 紧凑格式 → { name, data }（结构和页面的一样；读进页面后还会经过各页面自己的检查） */
   function expand(a) {
     if (Array.isArray(a) && a[0] > COMPACT) throw new Error('这个分享码来自更新的版本，请先刷新网页、更新到最新版再导入');
-    if (!Array.isArray(a) || [2, 3, 4, 5, 6, 7, 8].indexOf(a[0]) < 0 || !Array.isArray(a[2]) || !Array.isArray(a[3])) throw new Error('无法识别：分享码不完整或已损坏');
+    if (!Array.isArray(a) || [2, 3, 4, 5, 6, 7, 8, 9].indexOf(a[0]) < 0 || !Array.isArray(a[2]) || !Array.isArray(a[3])) throw new Error('无法识别：分享码不完整或已损坏');
     var v2 = a[0] === 2;
     var kill = a[2].map(function (r, i) {
       r = Array.isArray(r) ? r : [];
@@ -293,6 +329,7 @@
     });
     var send = arr(a[5]).map(function (r, i) { return expandSend(r, i, a[0]); });   // 版本 3 以前没有送人组
     var buff = arr(a[6]).map(expandBuff);               // 版本 4 以前没有 buff 组
+    var crit = arr(a[7]).map(expandCrit);               // 版本 8 以前没有暴击组
     var combo = null, c = a[4];
     if (Array.isArray(c)) {
       var n = int(c[0], 1, 99) || 3;
@@ -300,7 +337,8 @@
       var did = function (x) { var i = int(x, 1, deal.length); return i ? deal[i - 1].id : null; };
       var sid = function (x) { var i = int(x, 1, send.length); return i ? send[i - 1].id : null; };
       var bid = function (x) { var i = int(x, 1, buff.length); return i ? buff[i - 1].id : null; };
-      var plan = { turns: n, kill: [], deal: [], split: [], send: [], buff: [], ebuff: [], kfail: [], sfail: [], counter: [], extra: [], global: int(c[10], 0, 99) || 0 };
+      var cid = function (x) { var i = int(x, 1, crit.length); return i ? crit[i - 1].id : null; };
+      var plan = { turns: n, kill: [], deal: [], split: [], send: [], buff: [], ebuff: [], kfail: [], sfail: [], counter: [], crit: [], extra: [], global: int(c[10], 0, 99) || 0 };
       for (var t = 0; t < n; t++) {
         plan.kill.push(kid((c[1] || [])[t]));
         plan.split.push(null);
@@ -311,6 +349,7 @@
         plan.sfail.push(sid(arr(c[8])[t]));
         var ct = arr(c[11])[t];                          // 版本 8 起有反击：0 = 没加，-1 = 加了、没放组
         plan.counter.push(ct === -1 ? '' : kid(ct) || (int(ct, 1, 9999) ? '' : null));
+        plan.crit.push(cid(arr(c[12])[t]));                // 版本 9 起有暴击组
         var x = arr(arr(c[9])[t]);
         plan.extra.push(x.length ? { d: int(x[4], 0, 99) || 0, b: int(x[0], 0, 99) || 0, k: int(x[1], 0, 99) || 0, e: int(x[2], 0, 99) || 0, s: int(x[3], 0, 99) || 0 } : null);
       }
@@ -323,12 +362,12 @@
         var each = function (j, f) { return alts.map(function (x, k) { return f(arr(s[j])[k]); }); };
         plan.split[s[0]] = { alts: alts, other: kid(s[2]), sends: each(3, sid), sendOther: sid(s[4]), buffs: each(5, bid), buffOther: bid(s[6]),
           ebuffs: each(7, bid), ebuffOther: bid(s[8]), kfails: each(9, kid), kfailOther: kid(s[10]), sfails: each(11, sid), sfailOther: sid(s[12]),
-          counters: each(13, kid), counterOther: kid(s[14]) };
+          counters: each(13, kid), counterOther: kid(s[14]), crits: each(15, cid), critOther: cid(s[16]) };
       });
       combo = plan;
     }
     return { name: str(a[1]).slice(0, 30) || '导入的工作目录',
-      data: { kill: { groups: kill }, deal: { groups: deal }, send: { groups: send }, buff: { groups: buff }, combo: combo } };
+      data: { kill: { groups: kill }, deal: { groups: deal }, send: { groups: send }, buff: { groups: buff }, crit: { groups: crit }, combo: combo } };
   }
 
   /** 分享码：紧凑格式 → 压缩（更短时）→ base64url（Promise） */
@@ -380,7 +419,7 @@
    * 只留下方案里用到的组（分享某个方案时，不把无关的组一起带出去）。方案里一个组都没用到时原样返回
    */
   function usedOnly(data) {
-    var plan = data.combo || {}, kill = {}, deal = {}, send = {}, buff = {}, any = false;
+    var plan = data.combo || {}, kill = {}, deal = {}, send = {}, buff = {}, crit = {}, any = false;
     var mark = function (set, list) { arr(list).forEach(function (id) { if (id) { set[id] = any = true; } }); };
     mark(kill, plan.kill);
     mark(kill, plan.kfail);
@@ -389,11 +428,13 @@
     mark(send, plan.sfail);
     mark(buff, plan.buff);
     mark(buff, plan.ebuff);
+    mark(crit, plan.crit);
     (plan.split || []).forEach(function (sp) {
       if (!sp) return;
       mark(kill, arr(sp.alts).concat(sp.other, arr(sp.kfails), sp.kfailOther, arr(sp.counters), sp.counterOther));
       mark(send, arr(sp.sends).concat(sp.sendOther, arr(sp.sfails), sp.sfailOther));
       mark(buff, arr(sp.buffs).concat(sp.buffOther, arr(sp.ebuffs), sp.ebuffOther));
+      mark(crit, arr(sp.crits).concat(sp.critOther));
     });
     (plan.deal || []).forEach(function (p) { if (p && p.id) { deal[p.id] = any = true; } });
     if (!any) return data;
@@ -402,6 +443,7 @@
       deal: { groups: data.deal.groups.filter(function (g) { return deal[g.id]; }) },
       send: { groups: (data.send ? data.send.groups : []).filter(function (g) { return send[g.id]; }) },
       buff: { groups: (data.buff ? data.buff.groups : []).filter(function (g) { return buff[g.id]; }) },
+      crit: { groups: (data.crit ? data.crit.groups : []).filter(function (g) { return crit[g.id]; }) },
       combo: plan,
     };
   }

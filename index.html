@@ -49,6 +49,7 @@
   <nav class="tabs" role="tablist" aria-label="功能">
     <button type="button" role="tab" data-tab="kill" aria-controls="viewKill"><span class="tab-long">击破概率</span><span class="tab-short">击破</span></button>
     <button type="button" role="tab" data-tab="deal" aria-controls="viewDeal"><span class="tab-long">发牌概率</span><span class="tab-short">发牌</span></button>
+    <button type="button" role="tab" data-tab="crit" aria-controls="viewCrit"><span class="tab-long">暴击概率</span><span class="tab-short">暴击</span></button>
     <button type="button" role="tab" data-tab="buff" aria-controls="viewBuff"><span class="tab-long">buff 成功率</span><span class="tab-short">buff</span></button>
     <button type="button" role="tab" data-tab="send" aria-controls="viewSend"><span class="tab-long">送人概率</span><span class="tab-short">送人</span></button>
     <button type="button" role="tab" data-tab="combo" aria-controls="viewCombo"><span class="tab-long">综合击破概率</span><span class="tab-short">综合</span></button>
@@ -185,6 +186,69 @@
     </details>
   </div>
 
+  <!-- ==================== 暴击概率 ==================== -->
+  <div id="viewCrit" role="tabpanel" hidden>
+    <div id="critGroups"></div>
+
+    <section class="result" aria-live="polite">
+      <div class="result-label">暴击成功率（发到选中的牌并且暴击）</div>
+      <div class="result-value idle" id="critProb">—</div>
+      <div class="meter" id="critMeterBox" hidden><span id="critMeter"></span></div>
+      <div class="result-note" id="critNote"></div>
+    </section>
+
+    <section class="panel">
+      <div class="option-row">
+        <span class="option-name">场上从者</span>
+        <div class="seg" id="critServants">
+          <button type="button" data-value="3">3 人</button><button type="button" data-value="2">2 人</button>
+        </div>
+      </div>
+      <label class="field crit-stars" id="critStarsField">
+        <span class="field-name">暴击星</span>
+        <input id="critStars" type="text" inputmode="numeric" enterkeyhint="next" autocomplete="off" placeholder="0 ~ 50">
+        <span class="field-hint" data-default="用完这回合的技能后持有的暴击星（50 颗 = 5 张卡各 10 颗）">用完这回合的技能后持有的暴击星（50 颗 = 5 张卡各 10 颗）</span>
+      </label>
+      <div class="option-row">
+        <span class="option-name">绿卡打头 / Mighty Chain</span>
+        <div class="seg" id="critChain">
+          <button type="button" data-value="false">没有</button><button type="button" data-value="true">有（+20%）</button>
+        </div>
+      </div>
+      <div class="option-row" id="critKRow" hidden>
+        <span class="option-name">任选的牌里至少</span>
+        <span class="dims" id="critK"></span>
+      </div>
+      <div class="option-row crit-copy">
+        <select id="critCopy" aria-label="从发牌组复制配卡和选牌"></select>
+      </div>
+    </section>
+
+    <div id="critOwners"></div>
+    <div class="actions actions-bare"><button type="button" id="critClear">清空选择</button></div>
+
+    <details class="panel about" id="critSteps">
+      <summary>计算过程</summary>
+      <div class="steps" id="critStepsBody"></div>
+    </details>
+
+    <details class="panel about">
+      <summary>暴击规则与说明</summary>
+      <ul>
+        <li>图文教程：<a href="guide.html#crit">使用指南 · 这一页的用法</a></li>
+        <li><b>这一页算的是</b>：这回合发到选中的牌，并且要暴击的牌都暴击了的概率（一回合、新洗的牌库发 5 张）。</li>
+        <li><b>分星</b>：每张卡的权重 = 集星权重 × (1 + 集中度 buff + 这种颜色的集中度 buff) + 随机加成。随机加成每回合把 50、20、20、0、0 随机分给发到的 5 张卡。暴击星一颗一颗分，每颗按「这张卡的权重 / 还没满的卡的权重之和」落到某张卡上；一张卡最多 10 颗，满了就排除。</li>
+        <li><b>暴击率</b> = 星数 × 10%，最多 100%。绿卡打头或 Mighty Chain 时，这回合打出的指令卡再 +20%（宝具卡、EX 卡不加）。</li>
+        <li><b>集星权重</b>：从者的基础数值，由职阶和幸运决定（例如 Rider 200、Saber 100、Berserker 10），可以点「按职阶填」，各从者的准确数值见 Mooncell 的从者页面。<b>集中度 buff</b>：「暴击星集中度提升 / 下降」，填百分数，可以是负数；按颜色的（例如「Buster 卡暴击星集中度提升」）填在配卡下面。暴击星数、集中度都按用完这回合的技能后的填。</li>
+        <li><b>要打出的牌</b>：一回合最多打 3 张指令卡。点「打出」选牌，再点「暴击」切换：<b>必须</b> = 这张一定要暴击；<b>任选</b> = 标了任选的牌里至少 k 张暴击就行（k 在上面设）；<b>不需要</b> = 要发到、打出，但不用暴击。没选的牌发到了也不会打出，但会分走星星。</li>
+        <li>同一从者同色的牌发到的比要的多时（例如要 1 张 B，发到了 2 张 B），打星多的那张：星多的当「必须」，其次当「任选」。开了纹章的牌只认那一张。</li>
+        <li><b>没指定配卡的从者</b>：他的牌只看权重（不能选他的牌打出）。</li>
+        <li><b>放进综合页</b>：放在「暴击」一行（发牌之后、我方 buff 之前）。分星跟着发牌走，只有洗牌才会重新分；暴击按每条世界线判定，换出牌时重新判定。这一回合有发牌组时，按发牌组的手牌一起算（暴击组的配卡要和发牌组一样）。</li>
+        <li><b>暴击组</b>：可以保存好几组，放进「综合击破概率」页。</li>
+      </ul>
+    </details>
+  </div>
+
   <!-- ==================== buff 成功率 ==================== -->
   <div id="viewBuff" role="tabpanel" hidden>
     <div id="buffGroups"></div>
@@ -313,6 +377,8 @@
     <section class="panel">
       <div class="panel-title">发牌组 <span class="panel-sub">放到「发牌」一行，占的回合数 = 共享范围</span></div>
       <div class="palette" id="paletteDeal"></div>
+      <div class="panel-title">暴击组 <span class="panel-sub">放到「暴击」一行（发牌之后、我方 buff 之前）</span></div>
+      <div class="palette" id="paletteCrit"></div>
       <div class="panel-title">buff 组 <span class="panel-sub">放到「我方 buff」或「敌方 buff」一行</span></div>
       <div class="palette" id="paletteBuff"></div>
       <div class="panel-title">伤害组 <span class="panel-sub">放到「击破」一行；SL 次数 = 能换几次出牌</span></div>
@@ -345,10 +411,11 @@
       <ul>
         <li>图文教程：<a href="guide.html#combo">使用指南 · 这一页的用法</a></li>
         <li><b>世界线</b>：一条世界线 = 从头到尾的一次完整经过（包括在哪里失败、在哪里 SL）。综合击破概率 = 能走到成功的世界线的概率之和。随机的分叉（判定成功 / 失败、发到哪种牌）按概率相加；自己选的分叉（用哪种方法救、先试哪种出牌、用哪组 buff）每种都走一遍，取结果最好的。完整规则见 GitHub 上的《世界线规则》。</li>
-        <li><b>回合</b>：每列一个回合，从上往下是结算顺序：发牌 → 我方 buff → 击破 → 敌方 buff → 送人。空着的格子 = 不需要（100%）。没放 buff 组、没设额外 SL 的方案，结果和 v0.9 相同。</li>
+        <li><b>回合</b>：每列一个回合，从上往下是结算顺序：发牌 → 暴击 → 我方 buff → 击破 → 敌方 buff → 送人。空着的格子 = 不需要（100%）。没放 buff 组、没设额外 SL 的方案，结果和 v0.9 相同。</li>
         <li><b>我方 buff</b>：buff 一个一个判定，失败时用这个 buff 自己的 SL 次数重抽（只重抽它，前面的保留）；之后换出牌也不会重新放技能。buff 组全部成功 → 用「击破」格的伤害组；有失败 → 用下面「我方 buff 没成功时用」格的伤害组（空着 = 失败）。</li>
         <li><b>击破 → 敌方 buff → 送人</b>：换出牌 = 一条新的世界线，击破、敌方 buff、送人一起重新判定。换出牌的次数 = 伤害组的 SL 次数（没放伤害组时 = 送人组的 SL 次数）；送人组自己的 SL 不另外算。敌方 buff 每条世界线判定一次；全部成功 → 用「送人」格的送人组，有失败 → 用「敌方 buff 没成功时用」格的送人组（空着 = 失败）。</li>
         <li><b>额外 SL</b>：每个阶段格子（我方 buff / 击破 / 敌方 buff / 送人）下面有「＋额外 SL」，给这一回合的这个阶段加几次 SL，只能在这个阶段用（击破阶段的例外：相当于这一回合多几次换出牌，击破、敌方 buff、送人、反击失败时都能用）；「全局额外 SL」整个方案共用。发牌组下面的「＋额外 SL」是洗牌次数：只在这一轮发牌的第 1 个回合能用，看到手牌后、或者这一回合任何一步失败后都可以洗牌重来（我方 buff 的结果保留，换出牌次数和击破阶段的额外 SL 重新算满）；全局额外 SL 不能用来洗牌。用在哪一步，就只重抽那一步和后面的（例如送人失败时用一次，击破的结果保留）。有全局额外 SL 时，前面的回合用掉了后面就少了，结果不能拆成各回合相乘。</li>
+        <li><b>暴击</b>：放暴击组（暴击页）。分星跟着手牌走：发牌时就分好，换出牌、各种 SL 都不变，只有洗牌才重新发牌、分星；暴击按每条世界线判定：一种出牌的单次击破率 × 它的暴击要求满足的概率，换出牌时一起重新判定。这一轮有发牌组时，和发牌组一起逐一列出各种发牌情况来算，暴击组的场上人数、配卡和纹章要和发牌组一样（暴击页可以「从发牌组复制」）；同一回合的几个暴击组（不同条件格）的暴击星数、集星权重、集中度要一样。没有发牌组的回合按新洗的牌库发 5 张算（近似）。洗不洗牌只看手牌，不看分星。按条件分配时，条件格的暴击空着 = 跟随回合。</li>
         <li><b>发牌组</b>占几个回合由它的「回合」设置决定（1 / 2 / 3 列），放在第 k 回合表示第 k 回合重新洗牌。同一个组可以用在好几个回合。</li>
         <li><b>洗牌</b>：3 人每 3 回合洗一次牌（2 人每 2 回合），有从者退场时下一回合立刻洗牌。发牌组放在不是正常洗牌的回合时，会提示「需要前一回合有从者退场」，请自己确认。</li>
         <li><b>按条件分配</b>：发牌组有「或者」的几种条件、各牌型的打法不同时，在被它占用的回合点「按条件分配」，这一列分成「回合 / 条件 1 … / 其他」几小列，每小列从上往下就是一种打法。条件格的伤害组空着 = 不需要击破；其他格空着 = 失败；我方 buff、敌方 buff、送人空着 = 跟随「回合」那一小列。</li>
@@ -360,7 +427,7 @@
   </div>
 
   <footer>
-    <div>v1.7 · 计算全部在本机完成，不上传任何数据</div>
+    <div>v1.8 · 计算全部在本机完成，不上传任何数据</div>
     <div class="footer-links">
       <a href="guide.html">使用指南</a> ·
       <a href="https://github.com/ada-yl5326/fgo-prob-calc" target="_blank" rel="noopener">GitHub 仓库</a> ·
@@ -374,11 +441,13 @@
 <script src="groups.js"></script>
 <script src="killprob.js"></script>
 <script src="deal.js"></script>
+<script src="crit.js"></script>
 <script src="combo.js"></script>
 <script src="send.js"></script>
 <script src="buff.js"></script>
 <script src="app.js"></script>
 <script src="deal-app.js"></script>
+<script src="crit-app.js"></script>
 <script src="send-app.js"></script>
 <script src="buff-app.js"></script>
 <script src="combo-app.js"></script>
